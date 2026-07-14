@@ -1,0 +1,5 @@
+.conda/
+.pylibs/
+.matplotlib/
+.venv/
+__pycache__/
