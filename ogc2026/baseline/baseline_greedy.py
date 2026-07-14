@@ -386,7 +386,7 @@ def greedyalgorithm(prob_info: dict, timelimit: float,
     # -- Phase 1: aggressive greedy --------------------------------------------
     sorted_indices = sorted(
         range(n_blocks),
-        key=lambda i: (blocks_data[i]["due_date"], blocks_data[i]["processing_time"])
+        key=lambda i: (blocks_data[i]["due_date"], -blocks_data[i]["processing_time"])
     )
     print(f"[Greedy] {'-' * 56}")
     print("[Greedy] Phase 1 : EDD greedy placement ...")
