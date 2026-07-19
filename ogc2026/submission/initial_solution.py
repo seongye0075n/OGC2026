@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+from collections import Counter
 from dataclasses import dataclass
 import math
+import time
+from typing import Any
 
 try:
     from .parameters import get_default_config
@@ -751,3 +754,810 @@ def build_initial_assignments(prob_info, block_order, deadline, config=None):
     _ = deadline
     _ = config
     raise NotImplementedError("TODO: build a complete initial assignment set for every block.")
+
+
+@dataclass(frozen=True, slots=True)
+class PlacementRecord:
+    """Diagnostic record for one selected placement during initial construction."""
+
+    block_id: int
+    order_index: int
+    due_date: int
+    processing_time: int
+    release_time: int
+    selected_bay_id: int
+    selected_bay_preference: int | float
+    selected_orient_idx: int
+    selected_x: int
+    selected_y: int
+    entry_time: int
+    exit_time: int
+    tardiness: float
+    position_source: str
+    objective_delta: Any | None
+    tested_bays: int
+    tested_time_candidates: int
+    tested_position_candidates: int
+    feasibility_calls: int
+    elapsed_seconds: float
+
+
+@dataclass(frozen=True, slots=True)
+class InitialConstructionResult:
+    """Result container for the first complete initial-construction heuristic."""
+
+    success: bool
+    state: SolutionState
+    failed_block_id: int | None
+    placed_block_count: int
+    total_block_count: int
+    runtime_seconds: float
+    timed_out: bool
+    failure_reason: str | None
+    block_order: tuple[int, ...]
+    placement_records: tuple[PlacementRecord, ...]
+    statistics: dict[str, Any]
+    objective_value: Any | None
+
+
+@dataclass(frozen=True, slots=True)
+class _BaySearchResult:
+    """Detailed search result for one block in one target bay."""
+
+    assignment: Assignment | None
+    position_source: str | None
+    entry_candidates_generated: int
+    entry_candidates_tested: int
+    orientation_candidates_tested: int
+    corner_points_generated: int
+    corner_points_tested: int
+    extreme_points_generated: int
+    extreme_points_tested: int
+    tested_position_candidates: int
+    feasibility_calls: int
+    timed_out: bool
+
+
+def _load_construction_dependencies():
+    """Import construction-time helpers lazily to avoid circular imports."""
+    try:
+        from .collision import evaluate_final_candidate_feasibility
+        from .objective import compute_objective_delta, compute_objective_value
+    except ImportError:  # pragma: no cover - direct script execution
+        from collision import evaluate_final_candidate_feasibility
+        from objective import compute_objective_delta, compute_objective_value
+    return evaluate_final_candidate_feasibility, compute_objective_delta, compute_objective_value
+
+
+def _make_initial_statistics() -> dict[str, Any]:
+    """Create a mutable statistics dictionary for one construction run."""
+    return {
+        "blocks_attempted": 0,
+        "blocks_placed": 0,
+        "bays_tested": 0,
+        "entry_candidates_generated": 0,
+        "entry_candidates_tested": 0,
+        "orientation_candidates_tested": 0,
+        "corner_points_generated": 0,
+        "corner_points_tested": 0,
+        "extreme_points_generated": 0,
+        "extreme_points_tested": 0,
+        "final_feasibility_calls": 0,
+        "feasibility_passes": 0,
+        "feasibility_failures": 0,
+        "failure_stage_counts": Counter(),
+        "failure_reason_counts": Counter(),
+        "tardy_block_count": 0,
+        "total_tardiness": 0.0,
+        "selected_cp_count": 0,
+        "selected_ep_count": 0,
+        "maximum_entry_time": 0,
+        "maximum_exit_time": 0,
+    }
+
+
+def _finalize_statistics(statistics: dict[str, Any]) -> dict[str, Any]:
+    """Convert internal counters to plain serializable structures."""
+    return {
+        key: dict(value) if isinstance(value, Counter) else value
+        for key, value in statistics.items()
+    }
+
+
+def _check_deadline(deadline: float | None) -> bool:
+    """Return True when the current wall clock has reached the deadline."""
+    return deadline is not None and time.perf_counter() >= deadline
+
+
+def _strict_interval_overlap(a_min: float, a_max: float, b_min: float, b_max: float) -> bool:
+    """Return True if two open intervals overlap under the official strict rule."""
+    return a_min < b_max and b_min < a_max
+
+
+def _get_processing_time(block_data: dict, block_id: int) -> int:
+    """Return one block processing time after validating its type."""
+    processing_time = block_data.get("processing_time")
+    if type(processing_time) is not int:
+        raise TypeError(f"processing_time for block_id {block_id} must be an int.")
+    if processing_time <= 0:
+        raise ValueError(f"processing_time for block_id {block_id} must be positive.")
+    return processing_time
+
+
+def _get_release_time(block_data: dict, block_id: int) -> int:
+    """Return one block release time after validating its type."""
+    release_time = block_data.get("release_time")
+    if type(release_time) is not int:
+        raise TypeError(f"release_time for block_id {block_id} must be an int.")
+    return release_time
+
+
+def _get_due_date(block_data: dict, block_id: int) -> int:
+    """Return one block due date after validating its type."""
+    due_date = block_data.get("due_date")
+    if type(due_date) is not int:
+        raise TypeError(f"due_date for block_id {block_id} must be an int.")
+    return due_date
+
+
+def _get_bay_preferences(block_data: dict, block_id: int) -> list[int | float]:
+    """Return bay preference values for one block after basic validation."""
+    bay_preferences = block_data.get("bay_preferences")
+    if not isinstance(bay_preferences, list):
+        raise TypeError(f"bay_preferences for block_id {block_id} must be a list.")
+    return bay_preferences
+
+
+def _get_time_overlapping_assignments(
+    state: SolutionState,
+    bay_id: int,
+    entry_time: int,
+    exit_time: int,
+) -> list[Assignment]:
+    """Return time-overlapping assignments in one bay under the official strict rule."""
+    overlapping_ids = state.get_time_overlapping_blocks(bay_id, entry_time, exit_time)
+    return [state.get_assignment(block_id) for block_id in overlapping_ids]
+
+
+def _build_obstacle_bboxes(
+    prob_info: dict,
+    assignments: list[Assignment],
+) -> list[tuple[Assignment, tuple[float, float, float, float]]]:
+    """Return world-coordinate AABBs for time-overlapping assignments."""
+    bbox_cache: dict[tuple[int, int], tuple[float, float, float, float]] = {}
+    obstacle_bboxes: list[tuple[Assignment, tuple[float, float, float, float]]] = []
+    for assignment in assignments:
+        if assignment is None:
+            continue
+        obstacle_bboxes.append((assignment, _get_world_bbox(assignment, bbox_cache, prob_info)))
+    return obstacle_bboxes
+
+
+def _position_sort_key(
+    position: tuple[int, int],
+    local_bbox: tuple[float, float, float, float],
+) -> tuple[float, int, int]:
+    """Deterministic ordering for CP and EP positions."""
+    x, y = position
+    return (y + local_bbox[3], y, x)
+
+
+def _position_is_inside_bay(
+    position: tuple[int, int],
+    local_bbox: tuple[float, float, float, float],
+    bay_width,
+    bay_height,
+) -> bool:
+    """Return True if a reference-point position keeps the AABB inside the bay."""
+    return _is_bbox_inside_bay(position[0], position[1], local_bbox, bay_width, bay_height)
+
+
+def _clamp_position_to_bay(
+    position: tuple[int, int],
+    local_bbox: tuple[float, float, float, float],
+    bay_width,
+    bay_height,
+) -> tuple[int, int] | None:
+    """Clamp one reference-point position into the integer feasible bay range."""
+    min_x, min_y, max_x, max_y = local_bbox
+    x_low = int(math.ceil(-min_x))
+    x_high = int(math.floor(bay_width - max_x))
+    y_low = int(math.ceil(-min_y))
+    y_high = int(math.floor(bay_height - max_y))
+    if x_low > x_high or y_low > y_high:
+        return None
+    x = min(max(position[0], x_low), x_high)
+    y = min(max(position[1], y_low), y_high)
+    return (int(x), int(y))
+
+
+def _project_left(
+    position: tuple[int, int],
+    local_bbox: tuple[float, float, float, float],
+    obstacle_bboxes: list[tuple[Assignment, tuple[float, float, float, float]]],
+    bay_width,
+    bay_height,
+) -> tuple[int, int]:
+    """Project one candidate position left until blocked by a bay wall or obstacle AABB."""
+    x, y = position
+    min_x, min_y, _, max_y = local_bbox
+    current_min_x = x + min_x
+    current_min_y = y + min_y
+    current_max_y = y + max_y
+    left_blocker = 0.0
+
+    for _, obstacle_bbox in obstacle_bboxes:
+        obs_min_x, obs_min_y, obs_max_x, obs_max_y = obstacle_bbox
+        if _strict_interval_overlap(current_min_y, current_max_y, obs_min_y, obs_max_y) and obs_max_x <= current_min_x:
+            left_blocker = max(left_blocker, obs_max_x)
+
+    projected_x = int(math.ceil(left_blocker - min_x))
+    clamped = _clamp_position_to_bay((projected_x, y), local_bbox, bay_width, bay_height)
+    return clamped if clamped is not None else position
+
+
+def _project_down(
+    position: tuple[int, int],
+    local_bbox: tuple[float, float, float, float],
+    obstacle_bboxes: list[tuple[Assignment, tuple[float, float, float, float]]],
+    bay_width,
+    bay_height,
+) -> tuple[int, int]:
+    """Project one candidate position down until blocked by a bay wall or obstacle AABB."""
+    x, y = position
+    min_x, min_y, max_x, _ = local_bbox
+    current_min_x = x + min_x
+    current_max_x = x + max_x
+    current_min_y = y + min_y
+    lower_blocker = 0.0
+
+    for _, obstacle_bbox in obstacle_bboxes:
+        obs_min_x, obs_min_y, obs_max_x, obs_max_y = obstacle_bbox
+        if _strict_interval_overlap(current_min_x, current_max_x, obs_min_x, obs_max_x) and obs_max_y <= current_min_y:
+            lower_blocker = max(lower_blocker, obs_max_y)
+
+    projected_y = int(math.ceil(lower_blocker - min_y))
+    clamped = _clamp_position_to_bay((x, projected_y), local_bbox, bay_width, bay_height)
+    return clamped if clamped is not None else position
+
+
+def _generate_projection_seeds(
+    local_bbox: tuple[float, float, float, float],
+    obstacle_bboxes: list[tuple[Assignment, tuple[float, float, float, float]]],
+    corner_points: tuple[tuple[int, int], ...],
+    bay_width,
+    bay_height,
+) -> tuple[tuple[int, int], ...]:
+    """Create deterministic seed positions for the projected CP+EP heuristic."""
+    min_x, min_y, _, _ = local_bbox
+    seeds: set[tuple[int, int]] = set(corner_points)
+    for _, obstacle_bbox in obstacle_bboxes:
+        obs_min_x, obs_min_y, obs_max_x, obs_max_y = obstacle_bbox
+        raw_seeds = (
+            (int(math.ceil(obs_min_x - min_x)), int(math.ceil(obs_min_y - min_y))),
+            (int(math.ceil(obs_max_x - min_x)), int(math.ceil(obs_min_y - min_y))),
+            (int(math.ceil(obs_min_x - min_x)), int(math.ceil(obs_max_y - min_y))),
+            (int(math.ceil(obs_max_x - min_x)), int(math.ceil(obs_max_y - min_y))),
+        )
+        for seed in raw_seeds:
+            clamped = _clamp_position_to_bay(seed, local_bbox, bay_width, bay_height)
+            if clamped is not None:
+                seeds.add(clamped)
+    return tuple(sorted(seeds))
+
+
+def _extract_failure_labels(result) -> tuple[str, ...]:
+    """Extract deterministic failure labels from a final candidate-feasibility result."""
+    labels: list[str] = [result.stage]
+    if result.stage == "STATIC_FEASIBILITY":
+        labels.append(result.static_result.stage)
+    elif result.stage == "MANDATORY_CRANE":
+        labels.append(result.mandatory_result.stage)
+        labels.append(result.static_result.stage)
+    elif result.stage == "EVENT_TIME_ORDER":
+        if result.failed_event_stage is not None:
+            labels.append(result.failed_event_stage)
+        if result.mandatory_result.stage != "PASS":
+            labels.append(result.mandatory_result.stage)
+        if result.static_result.stage != "PASS":
+            labels.append(result.static_result.stage)
+    return tuple(label for label in labels if label != "PASS")
+
+
+def _extract_failure_reason(result) -> str:
+    """Extract one compact failure reason label from a final candidate-feasibility result."""
+    return (
+        result.failed_event_stage
+        or (result.mandatory_result.stage if result.mandatory_result.stage != "PASS" else None)
+        or (result.static_result.stage if result.static_result.stage != "PASS" else None)
+        or result.reason
+        or result.stage
+    )
+
+
+def _record_feasibility_result(statistics: dict[str, Any], result) -> None:
+    """Accumulate one candidate feasibility result into global construction statistics."""
+    statistics["final_feasibility_calls"] += 1
+    if result.feasible:
+        statistics["feasibility_passes"] += 1
+        return
+
+    statistics["feasibility_failures"] += 1
+    for label in _extract_failure_labels(result):
+        statistics["failure_stage_counts"][label] += 1
+    statistics["failure_reason_counts"][_extract_failure_reason(result)] += 1
+
+
+def get_edd_lpt_block_order(prob_info: dict) -> tuple[int, ...]:
+    """Return the deterministic EDD + LPT processing order for all block ids."""
+    _validate_prob_info_for_candidates(prob_info)
+
+    def sort_key(block_id: int) -> tuple[int, int, int, int]:
+        block_data = _get_block_data(prob_info, block_id)
+        return (
+            _get_due_date(block_data, block_id),
+            -_get_processing_time(block_data, block_id),
+            _get_release_time(block_data, block_id),
+            block_id,
+        )
+
+    return tuple(sorted(range(len(prob_info["blocks"])), key=sort_key))
+
+
+def get_preference_ordered_bays(prob_info: dict, block_id: int) -> tuple[int, ...]:
+    """Return bay ids sorted by descending preference value and ascending bay id."""
+    _validate_prob_info_for_candidates(prob_info)
+    block_data = _get_block_data(prob_info, block_id)
+    bay_preferences = _get_bay_preferences(block_data, block_id)
+    if len(bay_preferences) != len(prob_info["bays"]):
+        raise ValueError(
+            f"bay_preferences length for block_id {block_id} does not match the number of bays."
+        )
+    return tuple(sorted(range(len(prob_info["bays"])), key=lambda bay_id: (-bay_preferences[bay_id], bay_id)))
+
+
+def generate_entry_time_candidates(
+    prob_info: dict,
+    state: SolutionState,
+    block_id: int,
+    bay_id: int,
+) -> tuple[int, ...]:
+    """Return event-based entry-time candidates for one block and one bay."""
+    _validate_prob_info_for_candidates(prob_info)
+    state._validate_block_id(block_id)
+    state._validate_bay_id(bay_id)
+
+    block_data = _get_block_data(prob_info, block_id)
+    release_time = _get_release_time(block_data, block_id)
+    processing_time = _get_processing_time(block_data, block_id)
+
+    event_times: set[int] = set()
+    latest_exit_time = release_time
+    for existing_block_id in state.get_blocks_in_bay(bay_id):
+        existing_assignment = state.get_assignment(existing_block_id)
+        if existing_assignment is None:
+            continue
+        latest_exit_time = max(latest_exit_time, existing_assignment.exit_time)
+        if existing_assignment.entry_time >= release_time:
+            event_times.add(existing_assignment.entry_time)
+        if existing_assignment.exit_time >= release_time:
+            event_times.add(existing_assignment.exit_time)
+
+    candidate_times = {release_time}
+    candidate_times.update(event_times)
+    for event_time in event_times:
+        shifted = event_time - processing_time
+        if shifted >= release_time:
+            candidate_times.add(shifted)
+
+    tail_fallback_time = latest_exit_time
+    candidate_times.add(tail_fallback_time)
+    return tuple(sorted(candidate_times))
+
+
+def generate_corner_points(
+    prob_info: dict,
+    state: SolutionState,
+    block_id: int,
+    bay_id: int,
+    orient_idx: int,
+    entry_time: int,
+    exit_time: int,
+) -> tuple[tuple[int, int], ...]:
+    """Generate deterministic corner-point positions using only time-overlapping obstacles."""
+    block_data = _get_block_data(prob_info, block_id)
+    local_bbox = _compute_local_bbox(block_data, orient_idx, block_id)
+    bay_width, bay_height = _get_bay_dimensions(prob_info, bay_id)
+    overlapping_assignments = _get_time_overlapping_assignments(state, bay_id, entry_time, exit_time)
+    obstacle_bboxes = _build_obstacle_bboxes(prob_info, overlapping_assignments)
+
+    local_min_x, local_min_y, _, _ = local_bbox
+    corner_points: set[tuple[int, int]] = {
+        (int(math.ceil(-local_min_x)), int(math.ceil(-local_min_y))),
+    }
+
+    for _, obstacle_bbox in obstacle_bboxes:
+        obs_min_x, obs_min_y, obs_max_x, obs_max_y = obstacle_bbox
+        corner_points.add(
+            (int(math.ceil(obs_max_x - local_min_x)), int(math.ceil(obs_min_y - local_min_y)))
+        )
+        corner_points.add(
+            (int(math.ceil(obs_min_x - local_min_x)), int(math.ceil(obs_max_y - local_min_y)))
+        )
+
+    filtered_points = [
+        point
+        for point in corner_points
+        if _position_is_inside_bay(point, local_bbox, bay_width, bay_height)
+    ]
+    return tuple(sorted(filtered_points, key=lambda point: _position_sort_key(point, local_bbox)))
+
+
+def generate_extreme_points(
+    prob_info: dict,
+    state: SolutionState,
+    block_id: int,
+    bay_id: int,
+    orient_idx: int,
+    entry_time: int,
+    exit_time: int,
+    corner_points,
+) -> tuple[tuple[int, int], ...]:
+    """Generate projected AABB-based EP candidates after CP candidates fail."""
+    block_data = _get_block_data(prob_info, block_id)
+    local_bbox = _compute_local_bbox(block_data, orient_idx, block_id)
+    bay_width, bay_height = _get_bay_dimensions(prob_info, bay_id)
+    overlapping_assignments = _get_time_overlapping_assignments(state, bay_id, entry_time, exit_time)
+    obstacle_bboxes = _build_obstacle_bboxes(prob_info, overlapping_assignments)
+    seeds = _generate_projection_seeds(local_bbox, obstacle_bboxes, tuple(corner_points), bay_width, bay_height)
+
+    corner_point_set = set(corner_points)
+    extreme_points: set[tuple[int, int]] = set()
+
+    for seed in seeds:
+        for project_left_first in (True, False):
+            position = seed
+            seen_positions: set[tuple[int, int]] = set()
+            for _ in range(6):
+                if position in seen_positions:
+                    break
+                seen_positions.add(position)
+                if project_left_first:
+                    next_position = _project_down(
+                        _project_left(position, local_bbox, obstacle_bboxes, bay_width, bay_height),
+                        local_bbox,
+                        obstacle_bboxes,
+                        bay_width,
+                        bay_height,
+                    )
+                else:
+                    next_position = _project_left(
+                        _project_down(position, local_bbox, obstacle_bboxes, bay_width, bay_height),
+                        local_bbox,
+                        obstacle_bboxes,
+                        bay_width,
+                        bay_height,
+                    )
+                if next_position == position:
+                    break
+                position = next_position
+
+            if (
+                position not in corner_point_set
+                and _position_is_inside_bay(position, local_bbox, bay_width, bay_height)
+            ):
+                extreme_points.add(position)
+
+    return tuple(sorted(extreme_points, key=lambda point: _position_sort_key(point, local_bbox)))
+
+
+def _find_earliest_feasible_assignment_in_bay_detailed(
+    prob_info: dict,
+    state: SolutionState,
+    block_id: int,
+    bay_id: int,
+    *,
+    deadline: float | None,
+    statistics: dict[str, Any],
+) -> _BaySearchResult:
+    """Return the earliest feasible assignment details for one block in one bay."""
+    evaluate_final_candidate_feasibility, _, _ = _load_construction_dependencies()
+
+    block_data = _get_block_data(prob_info, block_id)
+    processing_time = _get_processing_time(block_data, block_id)
+    bay_width, bay_height = _get_bay_dimensions(prob_info, bay_id)
+    entry_candidates = generate_entry_time_candidates(prob_info, state, block_id, bay_id)
+    orientation_bboxes = _get_orientation_bbox_cache(prob_info, block_id)
+
+    counts = {
+        "entry_candidates_generated": len(entry_candidates),
+        "entry_candidates_tested": 0,
+        "orientation_candidates_tested": 0,
+        "corner_points_generated": 0,
+        "corner_points_tested": 0,
+        "extreme_points_generated": 0,
+        "extreme_points_tested": 0,
+        "tested_position_candidates": 0,
+        "feasibility_calls": 0,
+    }
+    statistics["entry_candidates_generated"] += len(entry_candidates)
+
+    for entry_time in entry_candidates:
+        if _check_deadline(deadline):
+            return _BaySearchResult(None, None, timed_out=True, **counts)
+
+        counts["entry_candidates_tested"] += 1
+        statistics["entry_candidates_tested"] += 1
+        exit_time = entry_time + processing_time
+
+        for orient_idx in range(_get_num_orientations(block_data, block_id)):
+            if _check_deadline(deadline):
+                return _BaySearchResult(None, None, timed_out=True, **counts)
+
+            counts["orientation_candidates_tested"] += 1
+            statistics["orientation_candidates_tested"] += 1
+            local_bbox = orientation_bboxes[orient_idx]
+            if not _bbox_can_fit_in_bay(local_bbox, bay_width, bay_height):
+                continue
+
+            corner_points = generate_corner_points(
+                prob_info,
+                state,
+                block_id,
+                bay_id,
+                orient_idx,
+                entry_time,
+                exit_time,
+            )
+            counts["corner_points_generated"] += len(corner_points)
+            statistics["corner_points_generated"] += len(corner_points)
+
+            for x, y in corner_points:
+                if _check_deadline(deadline):
+                    return _BaySearchResult(None, None, timed_out=True, **counts)
+                if not _position_is_inside_bay((x, y), local_bbox, bay_width, bay_height):
+                    continue
+
+                counts["corner_points_tested"] += 1
+                counts["tested_position_candidates"] += 1
+                counts["feasibility_calls"] += 1
+                statistics["corner_points_tested"] += 1
+                statistics["final_feasibility_calls"] += 0
+                statistics["extreme_points_tested"] += 0
+                statistics["tested_position_candidates"] = statistics.get("tested_position_candidates", 0) + 1
+
+                candidate = Assignment(
+                    block_id=block_id,
+                    bay_id=bay_id,
+                    orient_idx=orient_idx,
+                    x=x,
+                    y=y,
+                    entry_time=entry_time,
+                    exit_time=exit_time,
+                )
+                result = evaluate_final_candidate_feasibility(prob_info, state, candidate)
+                _record_feasibility_result(statistics, result)
+                if result.feasible:
+                    return _BaySearchResult(candidate, "CP", timed_out=False, **counts)
+
+            extreme_points = generate_extreme_points(
+                prob_info,
+                state,
+                block_id,
+                bay_id,
+                orient_idx,
+                entry_time,
+                exit_time,
+                corner_points,
+            )
+            counts["extreme_points_generated"] += len(extreme_points)
+            statistics["extreme_points_generated"] += len(extreme_points)
+
+            for x, y in extreme_points:
+                if _check_deadline(deadline):
+                    return _BaySearchResult(None, None, timed_out=True, **counts)
+                if not _position_is_inside_bay((x, y), local_bbox, bay_width, bay_height):
+                    continue
+
+                counts["extreme_points_tested"] += 1
+                counts["tested_position_candidates"] += 1
+                counts["feasibility_calls"] += 1
+                statistics["extreme_points_tested"] += 1
+                statistics["tested_position_candidates"] = statistics.get("tested_position_candidates", 0) + 1
+
+                candidate = Assignment(
+                    block_id=block_id,
+                    bay_id=bay_id,
+                    orient_idx=orient_idx,
+                    x=x,
+                    y=y,
+                    entry_time=entry_time,
+                    exit_time=exit_time,
+                )
+                result = evaluate_final_candidate_feasibility(prob_info, state, candidate)
+                _record_feasibility_result(statistics, result)
+                if result.feasible:
+                    return _BaySearchResult(candidate, "EP", timed_out=False, **counts)
+
+    return _BaySearchResult(None, None, timed_out=False, **counts)
+
+
+def find_earliest_feasible_assignment_in_bay(
+    prob_info: dict,
+    state: SolutionState,
+    block_id: int,
+    bay_id: int,
+    *,
+    deadline: float | None,
+    statistics: dict[str, Any],
+) -> Assignment | None:
+    """Return the earliest feasible assignment for one block in one bay, or None if none exists."""
+    return _find_earliest_feasible_assignment_in_bay_detailed(
+        prob_info,
+        state,
+        block_id,
+        bay_id,
+        deadline=deadline,
+        statistics=statistics,
+    ).assignment
+
+
+def construct_initial_solution(
+    prob_info: dict,
+    timelimit: float = 60.0,
+    *,
+    verbose: bool = False,
+) -> InitialConstructionResult:
+    """Construct the first complete feasible initial solution with an EDD+LPT heuristic."""
+    _, compute_objective_delta, compute_objective_value = _load_construction_dependencies()
+
+    start_time = time.perf_counter()
+    deadline = start_time + max(0.0, float(timelimit))
+    state = SolutionState(prob_info)
+    block_order = get_edd_lpt_block_order(prob_info)
+    statistics = _make_initial_statistics()
+    placement_records: list[PlacementRecord] = []
+    failed_block_id: int | None = None
+    failure_reason: str | None = None
+    timed_out = False
+
+    for order_index, block_id in enumerate(block_order):
+        if _check_deadline(deadline):
+            failed_block_id = block_id
+            failure_reason = "TIME_LIMIT"
+            timed_out = True
+            break
+
+        block_start = time.perf_counter()
+        statistics["blocks_attempted"] += 1
+        block_data = _get_block_data(prob_info, block_id)
+        due_date = _get_due_date(block_data, block_id)
+        processing_time = _get_processing_time(block_data, block_id)
+        release_time = _get_release_time(block_data, block_id)
+        preference_ordered_bays = get_preference_ordered_bays(prob_info, block_id)
+
+        selected_assignment: Assignment | None = None
+        selected_position_source: str | None = None
+        tested_bays = 0
+        tested_time_candidates = 0
+        tested_position_candidates = 0
+        feasibility_calls = 0
+
+        for bay_id in preference_ordered_bays:
+            if _check_deadline(deadline):
+                failed_block_id = block_id
+                failure_reason = "TIME_LIMIT"
+                timed_out = True
+                break
+
+            statistics["bays_tested"] += 1
+            tested_bays += 1
+            bay_search = _find_earliest_feasible_assignment_in_bay_detailed(
+                prob_info,
+                state,
+                block_id,
+                bay_id,
+                deadline=deadline,
+                statistics=statistics,
+            )
+            tested_time_candidates += bay_search.entry_candidates_tested
+            tested_position_candidates += bay_search.tested_position_candidates
+            feasibility_calls += bay_search.feasibility_calls
+
+            if bay_search.timed_out:
+                failed_block_id = block_id
+                failure_reason = "TIME_LIMIT"
+                timed_out = True
+                break
+
+            if bay_search.assignment is not None:
+                selected_assignment = bay_search.assignment
+                selected_position_source = bay_search.position_source
+                break
+
+        if timed_out:
+            break
+
+        if selected_assignment is None:
+            failed_block_id = block_id
+            failure_reason = "NO_FEASIBLE_ASSIGNMENT"
+            break
+
+        insert_change = AssignmentChange(
+            block_id=block_id,
+            old_assignment=None,
+            new_assignment=selected_assignment,
+        )
+        objective_delta = compute_objective_delta(prob_info, state, insert_change)
+        state.apply_change(insert_change)
+        state.validate_internal_state()
+
+        statistics["blocks_placed"] += 1
+        tardiness = max(0.0, selected_assignment.exit_time - due_date)
+        if tardiness > 0:
+            statistics["tardy_block_count"] += 1
+            statistics["total_tardiness"] += tardiness
+        if selected_position_source == "CP":
+            statistics["selected_cp_count"] += 1
+        elif selected_position_source == "EP":
+            statistics["selected_ep_count"] += 1
+        statistics["maximum_entry_time"] = max(statistics["maximum_entry_time"], selected_assignment.entry_time)
+        statistics["maximum_exit_time"] = max(statistics["maximum_exit_time"], selected_assignment.exit_time)
+
+        placement_record = PlacementRecord(
+            block_id=block_id,
+            order_index=order_index,
+            due_date=due_date,
+            processing_time=processing_time,
+            release_time=release_time,
+            selected_bay_id=selected_assignment.bay_id,
+            selected_bay_preference=_get_bay_preferences(block_data, block_id)[selected_assignment.bay_id],
+            selected_orient_idx=selected_assignment.orient_idx,
+            selected_x=selected_assignment.x,
+            selected_y=selected_assignment.y,
+            entry_time=selected_assignment.entry_time,
+            exit_time=selected_assignment.exit_time,
+            tardiness=tardiness,
+            position_source=selected_position_source or "UNKNOWN",
+            objective_delta=objective_delta,
+            tested_bays=tested_bays,
+            tested_time_candidates=tested_time_candidates,
+            tested_position_candidates=tested_position_candidates,
+            feasibility_calls=feasibility_calls,
+            elapsed_seconds=time.perf_counter() - block_start,
+        )
+        placement_records.append(placement_record)
+
+        if verbose:
+            tardy_note = f" tardiness={tardiness:.0f}" if tardiness > 0 else ""
+            print(
+                f"[construction] order={order_index:03d} block={block_id:03d} "
+                f"bay={selected_assignment.bay_id} orient={selected_assignment.orient_idx} "
+                f"pos=({selected_assignment.x},{selected_assignment.y}) "
+                f"interval=[{selected_assignment.entry_time},{selected_assignment.exit_time}) "
+                f"source={selected_position_source}{tardy_note}"
+            )
+
+    objective_value = compute_objective_value(prob_info, state)
+    runtime_seconds = time.perf_counter() - start_time
+    success = (
+        not timed_out
+        and failure_reason is None
+        and len(state.assignments) == len(prob_info["blocks"])
+        and objective_value.is_complete is True
+    )
+
+    return InitialConstructionResult(
+        success=success,
+        state=state,
+        failed_block_id=failed_block_id,
+        placed_block_count=len(state.assignments),
+        total_block_count=len(prob_info["blocks"]),
+        runtime_seconds=runtime_seconds,
+        timed_out=timed_out,
+        failure_reason=failure_reason,
+        block_order=block_order,
+        placement_records=tuple(placement_records),
+        statistics=_finalize_statistics(statistics),
+        objective_value=objective_value,
+    )

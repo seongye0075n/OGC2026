@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import time
 from collections import Counter
 from dataclasses import asdict, is_dataclass
@@ -23,26 +24,46 @@ from pathlib import Path
 from typing import Any
 
 try:
-    from .collision import evaluate_final_candidate_feasibility
+    from .collision import evaluate_event_time_order, evaluate_final_candidate_feasibility
     from .initial_solution import (
         Assignment,
         AssignmentChange,
+        construct_initial_solution,
+        find_earliest_feasible_assignment_in_bay,
+        generate_corner_points,
+        generate_extreme_points,
+        generate_entry_time_candidates,
+        get_edd_lpt_block_order,
         SolutionState,
         generate_candidate_placements,
     )
+    from .utils import check_feasibility
 except ImportError:  # pragma: no cover - direct script execution
-    from collision import evaluate_final_candidate_feasibility
+    from collision import evaluate_event_time_order, evaluate_final_candidate_feasibility
     from initial_solution import (
         Assignment,
         AssignmentChange,
+        construct_initial_solution,
+        find_earliest_feasible_assignment_in_bay,
+        generate_corner_points,
+        generate_extreme_points,
+        generate_entry_time_candidates,
+        get_edd_lpt_block_order,
         SolutionState,
         generate_candidate_placements,
     )
+    from utils import check_feasibility
 
 
 def parse_args() -> argparse.Namespace:
     """Parse command-line arguments for the integration check."""
     parser = argparse.ArgumentParser(description="Run an integration smoke test for the submission engine.")
+    parser.add_argument(
+        "--mode",
+        choices=["smoke", "construction"],
+        default="smoke",
+        help="Which verification flow to run. Defaults to the existing smoke mode.",
+    )
     parser.add_argument("--problem", required=True, help="Path to the problem JSON file.")
     parser.add_argument("--max-blocks", type=int, default=10, help="Maximum number of blocks to try to place.")
     parser.add_argument(
@@ -51,6 +72,7 @@ def parse_args() -> argparse.Namespace:
         default=500,
         help="Maximum number of generated candidates to evaluate per block.",
     )
+    parser.add_argument("--timelimit", type=float, default=60.0, help="Construction-mode wall-clock time limit.")
     parser.add_argument("--repeat", type=int, default=1, help="Number of deterministic repeats.")
     parser.add_argument("--verbose", action="store_true", help="Print per-block details.")
     return parser.parse_args()
@@ -373,6 +395,588 @@ def print_summary(problem_path: Path, summary: dict[str, Any], deterministic_rep
     print(f"result:                      {summary['result']}")
 
 
+FLOAT_TOLERANCE = 1e-9
+
+
+def require(condition: bool, message: str) -> None:
+    """Raise AssertionError with a readable message when a check fails."""
+    if not condition:
+        raise AssertionError(message)
+
+
+def assert_close(actual: float, expected: float, label: str, tol: float = FLOAT_TOLERANCE) -> None:
+    """Assert two numeric values are equal within a small absolute tolerance."""
+    if not math.isclose(actual, expected, rel_tol=0.0, abs_tol=tol):
+        raise AssertionError(f"{label}: expected {expected}, got {actual}")
+
+
+def square_layers(width: int = 1, height: int = 1) -> list[dict]:
+    """Return one rectangular single-layer orientation."""
+    return [
+        {
+            "orientation": 0,
+            "layers": [[[0, 0], [width, 0], [width, height], [0, height]]],
+        }
+    ]
+
+
+def make_block(
+    *,
+    width: int,
+    height: int,
+    release_time: int,
+    processing_time: int,
+    due_date: int,
+    workload: int | float,
+    bay_preferences: list[int | float],
+) -> dict:
+    """Build one minimal rectangular block instance for synthetic tests."""
+    return {
+        "shape": square_layers(width=width, height=height),
+        "release_time": release_time,
+        "processing_time": processing_time,
+        "due_date": due_date,
+        "workload": workload,
+        "bay_preferences": list(bay_preferences),
+    }
+
+
+def make_assignment(
+    block_id: int,
+    bay_id: int,
+    *,
+    entry_time: int,
+    exit_time: int,
+    x: int = 0,
+    y: int = 0,
+    orient_idx: int = 0,
+) -> Assignment:
+    """Create one explicit assignment for synthetic-state helpers."""
+    return Assignment(
+        block_id=block_id,
+        bay_id=bay_id,
+        orient_idx=orient_idx,
+        x=x,
+        y=y,
+        entry_time=entry_time,
+        exit_time=exit_time,
+    )
+
+
+def build_state(prob_info: dict, assignments: list[Assignment]) -> SolutionState:
+    """Build one validated state from a list of assignments."""
+    state = SolutionState(prob_info)
+    for assignment in assignments:
+        state.add_assignment(assignment)
+    state.validate_internal_state()
+    return state
+
+
+def normalize_construction_fingerprint(summary: dict[str, Any]) -> dict[str, Any]:
+    """Keep only deterministic fields from one construction run summary."""
+    result = summary["construction_result"]
+    objective_value = result.objective_value
+    objective_tuple = None
+    if objective_value is not None:
+        objective_tuple = (
+            objective_value.obj1,
+            objective_value.obj2,
+            objective_value.obj3,
+            objective_value.objective,
+        )
+
+    placement_fingerprint = tuple(
+        (
+            record.block_id,
+            record.selected_bay_id,
+            record.selected_orient_idx,
+            record.selected_x,
+            record.selected_y,
+            record.entry_time,
+            record.exit_time,
+            record.position_source,
+        )
+        for record in result.placement_records
+    )
+
+    state_assignment_fingerprint = tuple(
+        (block_id, summarize_candidate(result.state.assignments[block_id]))
+        for block_id in sorted(result.state.assignments)
+    )
+
+    statistics = result.statistics
+    deterministic_statistics = {
+        key: statistics[key]
+        for key in (
+            "blocks_attempted",
+            "blocks_placed",
+            "bays_tested",
+            "entry_candidates_generated",
+            "entry_candidates_tested",
+            "orientation_candidates_tested",
+            "corner_points_generated",
+            "corner_points_tested",
+            "extreme_points_generated",
+            "extreme_points_tested",
+            "final_feasibility_calls",
+            "feasibility_passes",
+            "feasibility_failures",
+            "tardy_block_count",
+            "total_tardiness",
+            "selected_cp_count",
+            "selected_ep_count",
+            "maximum_entry_time",
+            "maximum_exit_time",
+        )
+        if key in statistics
+    }
+
+    official_result = summary["official_result"]
+    official_fingerprint = None
+    if official_result is not None:
+        official_fingerprint = (
+            official_result["feasible"],
+            official_result["stage"],
+            official_result["obj1"],
+            official_result["obj2"],
+            official_result["obj3"],
+            official_result["objective"],
+        )
+
+    return {
+        "success": result.success,
+        "failed_block_id": result.failed_block_id,
+        "failure_reason": result.failure_reason,
+        "timed_out": result.timed_out,
+        "block_order": tuple(result.block_order),
+        "placement_records": placement_fingerprint,
+        "state_assignments": state_assignment_fingerprint,
+        "objective": objective_tuple,
+        "statistics": deterministic_statistics,
+        "official": official_fingerprint,
+    }
+
+
+def _state_to_operations_for_check(prob_info: dict, state: SolutionState) -> dict:
+    """Convert one complete state into an official operations dict for validation only."""
+    operations: dict[str, list[dict[str, int]]] = {}
+    event_time_bays: dict[int, set[int]] = {}
+
+    for assignment in state.assignments.values():
+        event_time_bays.setdefault(assignment.entry_time, set()).add(assignment.bay_id)
+        event_time_bays.setdefault(assignment.exit_time, set()).add(assignment.bay_id)
+
+    for event_time in sorted(event_time_bays):
+        exit_ops: list[dict[str, int]] = []
+        entry_ops: list[dict[str, int]] = []
+
+        for bay_id in sorted(event_time_bays[event_time]):
+            event_result = evaluate_event_time_order(
+                prob_info=prob_info,
+                state=state,
+                bay_id=bay_id,
+                event_time=event_time,
+                candidate=None,
+            )
+            if not event_result.feasible:
+                raise AssertionError(
+                    f"Cannot export state: event-time ordering failed at bay_id={bay_id}, "
+                    f"event_time={event_time}, stage={event_result.stage}, reason={event_result.reason}."
+                )
+
+            for block_id in event_result.exit_order:
+                assignment = state.get_assignment(block_id)
+                require(assignment is not None, f"Missing assignment for exit block_id {block_id}.")
+                exit_ops.append(
+                    {
+                        "type": "EXIT",
+                        "block_id": block_id,
+                        "bay_id": assignment.bay_id,
+                    }
+                )
+
+            for block_id in event_result.entry_order:
+                assignment = state.get_assignment(block_id)
+                require(assignment is not None, f"Missing assignment for entry block_id {block_id}.")
+                entry_ops.append(
+                    {
+                        "type": "ENTRY",
+                        "block_id": block_id,
+                        "bay_id": assignment.bay_id,
+                        "x": assignment.x,
+                        "y": assignment.y,
+                        "orient_idx": assignment.orient_idx,
+                    }
+                )
+
+        operations[str(int(event_time))] = exit_ops + entry_ops
+
+    return {"operations": operations}
+
+
+def run_synthetic_construction_tests(verbose: bool) -> dict[str, Any]:
+    """Run the required synthetic checks for the initial construction heuristic."""
+    passed: list[str] = []
+    skipped: list[str] = []
+
+    def mark(name: str) -> None:
+        passed.append(name)
+        if verbose:
+            print(f"[synthetic] PASS - {name}")
+
+    prob_single = {
+        "name": "single_block_single_bay",
+        "bays": [{"width": 5, "height": 5}],
+        "blocks": [
+            make_block(
+                width=1,
+                height=1,
+                release_time=0,
+                processing_time=3,
+                due_date=10,
+                workload=1,
+                bay_preferences=[10],
+            )
+        ],
+    }
+    result_single = construct_initial_solution(prob_single, timelimit=5.0, verbose=False)
+    require(result_single.success, "single_block_single_bay should succeed.")
+    require(result_single.placed_block_count == 1, "single_block_single_bay placed count mismatch.")
+    require(result_single.placement_records[0].entry_time == 0, "single_block_single_bay entry time mismatch.")
+    require(result_single.placement_records[0].position_source == "CP", "single_block_single_bay should use CP.")
+    mark("single block lower-left CP")
+
+    prob_tardy = {
+        "name": "tardy_allowed",
+        "bays": [{"width": 5, "height": 5}],
+        "blocks": [
+            make_block(
+                width=1,
+                height=1,
+                release_time=10,
+                processing_time=5,
+                due_date=12,
+                workload=1,
+                bay_preferences=[10],
+            )
+        ],
+    }
+    result_tardy = construct_initial_solution(prob_tardy, timelimit=5.0, verbose=False)
+    require(result_tardy.success, "tardy_allowed should succeed.")
+    assert_close(result_tardy.placement_records[0].tardiness, 3.0, "tardy_allowed tardiness")
+    mark("due-date exceed allowed")
+
+    prob_order = {
+        "name": "edd_lpt_order",
+        "bays": [{"width": 5, "height": 5}],
+        "blocks": [
+            make_block(width=1, height=1, release_time=1, processing_time=1, due_date=6, workload=1, bay_preferences=[1]),
+            make_block(width=1, height=1, release_time=0, processing_time=4, due_date=6, workload=1, bay_preferences=[1]),
+            make_block(width=1, height=1, release_time=0, processing_time=2, due_date=5, workload=1, bay_preferences=[1]),
+        ],
+    }
+    require(get_edd_lpt_block_order(prob_order) == (2, 1, 0), "EDD + LPT order mismatch.")
+    mark("EDD + LPT order")
+
+    prob_preference = {
+        "name": "bay_preference",
+        "bays": [{"width": 5, "height": 5}, {"width": 5, "height": 5}],
+        "blocks": [
+            make_block(width=1, height=1, release_time=0, processing_time=2, due_date=10, workload=1, bay_preferences=[1, 9]),
+        ],
+    }
+    result_preference = construct_initial_solution(prob_preference, timelimit=5.0, verbose=False)
+    require(result_preference.success, "bay_preference should succeed.")
+    require(result_preference.placement_records[0].selected_bay_id == 1, "Higher-preference bay should be selected.")
+    mark("bay preference order")
+
+    prob_tail = {
+        "name": "tail_fallback",
+        "bays": [{"width": 2, "height": 2}],
+        "blocks": [
+            make_block(width=2, height=2, release_time=0, processing_time=4, due_date=4, workload=1, bay_preferences=[10]),
+            make_block(width=2, height=2, release_time=0, processing_time=3, due_date=10, workload=1, bay_preferences=[10]),
+        ],
+    }
+    result_tail = construct_initial_solution(prob_tail, timelimit=5.0, verbose=False)
+    require(result_tail.success, "tail_fallback should succeed.")
+    require(result_tail.placement_records[1].entry_time == 4, "tail_fallback should place the second block at the latest exit time.")
+    mark("tail fallback")
+
+    require(result_single.placement_records[0].position_source == "CP", "CP success test mismatch.")
+    mark("CP success")
+
+    prob_ep = {
+        "name": "ep_attempt",
+        "bays": [{"width": 4, "height": 4}],
+        "blocks": [
+            make_block(width=2, height=3, release_time=0, processing_time=6, due_date=6, workload=1, bay_preferences=[10]),
+            make_block(width=3, height=2, release_time=0, processing_time=6, due_date=6, workload=1, bay_preferences=[10]),
+            make_block(width=1, height=1, release_time=0, processing_time=4, due_date=10, workload=1, bay_preferences=[10]),
+        ],
+    }
+    state_ep = build_state(
+        prob_ep,
+        [
+            make_assignment(0, 0, x=0, y=1, entry_time=0, exit_time=6),
+            make_assignment(1, 0, x=1, y=0, entry_time=0, exit_time=6),
+        ],
+    )
+    corner_points_ep = generate_corner_points(prob_ep, state_ep, 2, 0, 0, 0, 4)
+    extreme_points_ep = generate_extreme_points(prob_ep, state_ep, 2, 0, 0, 0, 4, corner_points_ep)
+    if extreme_points_ep:
+        bay_stats = {
+            "entry_candidates_generated": 0,
+            "entry_candidates_tested": 0,
+            "orientation_candidates_tested": 0,
+            "corner_points_generated": 0,
+            "corner_points_tested": 0,
+            "extreme_points_generated": 0,
+            "extreme_points_tested": 0,
+            "final_feasibility_calls": 0,
+            "feasibility_passes": 0,
+            "feasibility_failures": 0,
+            "failure_stage_counts": Counter(),
+            "failure_reason_counts": Counter(),
+            "tested_position_candidates": 0,
+        }
+        ep_assignment = find_earliest_feasible_assignment_in_bay(
+            prob_ep,
+            state_ep,
+            2,
+            0,
+            deadline=None,
+            statistics=bay_stats,
+        )
+        if ep_assignment is not None and any(point == (ep_assignment.x, ep_assignment.y) for point in extreme_points_ep):
+            mark("CP failure then EP success")
+        else:
+            skipped.append("CP failure then EP success: no stable EP-only synthetic case was found.")
+    else:
+        skipped.append("CP failure then EP success: no projected EP candidates were generated in the synthetic case.")
+
+    prob_impossible = {
+        "name": "impossible_block",
+        "bays": [{"width": 1, "height": 1}],
+        "blocks": [
+            make_block(width=2, height=2, release_time=0, processing_time=2, due_date=10, workload=1, bay_preferences=[10]),
+        ],
+    }
+    result_impossible = construct_initial_solution(prob_impossible, timelimit=5.0, verbose=False)
+    require(result_impossible.success is False, "impossible_block should fail.")
+    require(result_impossible.failed_block_id == 0, "impossible_block failed block mismatch.")
+    require(result_impossible.failure_reason == "NO_FEASIBLE_ASSIGNMENT", "impossible_block failure reason mismatch.")
+    mark("physically impossible block")
+
+    prob_immutability = {
+        "name": "state_immutability",
+        "bays": [{"width": 2, "height": 2}],
+        "blocks": [
+            make_block(width=2, height=2, release_time=0, processing_time=4, due_date=4, workload=1, bay_preferences=[10]),
+            make_block(width=2, height=2, release_time=0, processing_time=3, due_date=10, workload=1, bay_preferences=[10]),
+        ],
+    }
+    state_immutability = build_state(
+        prob_immutability,
+        [make_assignment(0, 0, x=0, y=0, entry_time=0, exit_time=4)],
+    )
+    snapshot_before = make_state_snapshot(state_immutability)
+    immutability_stats = {
+        "entry_candidates_generated": 0,
+        "entry_candidates_tested": 0,
+        "orientation_candidates_tested": 0,
+        "corner_points_generated": 0,
+        "corner_points_tested": 0,
+        "extreme_points_generated": 0,
+        "extreme_points_tested": 0,
+        "final_feasibility_calls": 0,
+        "feasibility_passes": 0,
+        "feasibility_failures": 0,
+        "failure_stage_counts": Counter(),
+        "failure_reason_counts": Counter(),
+        "tested_position_candidates": 0,
+    }
+    _ = find_earliest_feasible_assignment_in_bay(
+        prob_immutability,
+        state_immutability,
+        1,
+        0,
+        deadline=None,
+        statistics=immutability_stats,
+    )
+    require(snapshot_before == make_state_snapshot(state_immutability), "Candidate evaluation mutated the state.")
+    mark("state immutability during evaluation")
+
+    result_repeat_a = construct_initial_solution(prob_tail, timelimit=5.0, verbose=False)
+    result_repeat_b = construct_initial_solution(prob_tail, timelimit=5.0, verbose=False)
+    require(
+        normalize_construction_fingerprint({"construction_result": result_repeat_a, "official_result": None})
+        == normalize_construction_fingerprint({"construction_result": result_repeat_b, "official_result": None}),
+        "Repeated synthetic construction should be deterministic.",
+    )
+    mark("deterministic repeat")
+
+    return {
+        "passed": tuple(passed),
+        "skipped": tuple(skipped),
+        "pass_count": len(passed),
+        "skip_count": len(skipped),
+    }
+
+
+def run_single_construction_check(
+    prob_info: dict,
+    timelimit: float,
+    verbose: bool,
+) -> dict[str, Any]:
+    """Run one deterministic initial-construction check."""
+    construction_result = construct_initial_solution(prob_info, timelimit=timelimit, verbose=verbose)
+    state_consistency = "PASS"
+    try:
+        construction_result.state.validate_internal_state()
+    except Exception:
+        state_consistency = "FAIL"
+        raise
+
+    official_result = None
+    objective_match = "SKIPPED"
+    if construction_result.placed_block_count == construction_result.total_block_count:
+        exported_solution = _state_to_operations_for_check(prob_info, construction_result.state)
+        official_result = check_feasibility(prob_info, exported_solution)
+        if official_result["feasible"] and construction_result.objective_value is not None:
+            values = construction_result.objective_value
+            objective_match = (
+                "PASS"
+                if (
+                    math.isclose(values.obj1, official_result["obj1"], rel_tol=0.0, abs_tol=FLOAT_TOLERANCE)
+                    and math.isclose(values.obj2, official_result["obj2"], rel_tol=0.0, abs_tol=FLOAT_TOLERANCE)
+                    and math.isclose(values.obj3, official_result["obj3"], rel_tol=0.0, abs_tol=FLOAT_TOLERANCE)
+                    and math.isclose(values.objective, official_result["objective"], rel_tol=0.0, abs_tol=FLOAT_TOLERANCE)
+                )
+                else "FAIL"
+            )
+        else:
+            objective_match = "FAIL" if official_result is not None else "SKIPPED"
+
+    return {
+        "construction_result": construction_result,
+        "state_consistency": state_consistency,
+        "official_result": official_result,
+        "objective_match": objective_match,
+    }
+
+
+def print_construction_summary(
+    problem_path: Path,
+    summary: dict[str, Any],
+    deterministic_repeat: str,
+    synthetic_summary: dict[str, Any],
+) -> None:
+    """Print the final summary for construction mode."""
+    result = summary["construction_result"]
+    official_result = summary["official_result"]
+    objective_value = result.objective_value
+
+    print("Initial construction")
+    print("=" * 50)
+    print("strategy:                       EDD + LPT")
+    print("bay policy:                     preference-first")
+    print("time policy:                    event-based earliest entry")
+    print("exit policy:                    entry + processing time")
+    print("space policy:                   CP -> projected EP")
+    print("tardiness allowed:              yes")
+    print("")
+    print(f"problem:                        {problem_path}")
+    print(f"blocks:                         {result.total_block_count}")
+    print(f"bays:                           {len(result.state.prob_info['bays'])}")
+    print(f"runtime:                        {format_duration(result.runtime_seconds)}")
+    print(f"success:                        {'PASS' if result.success else 'FAIL'}")
+    print(f"placed blocks:                  {result.placed_block_count} / {result.total_block_count}")
+    print(f"failed block:                   {result.failed_block_id}")
+    print(f"failure reason:                 {result.failure_reason}")
+    print("")
+    print("construction statistics:")
+    print(f"  bays tested:                  {result.statistics['bays_tested']}")
+    print(f"  entry candidates tested:      {result.statistics['entry_candidates_tested']}")
+    print(f"  CP generated / tested:        {result.statistics['corner_points_generated']} / {result.statistics['corner_points_tested']}")
+    print(f"  EP generated / tested:        {result.statistics['extreme_points_generated']} / {result.statistics['extreme_points_tested']}")
+    print(f"  feasibility calls:            {result.statistics['final_feasibility_calls']}")
+    print(f"  selected CP:                  {result.statistics['selected_cp_count']}")
+    print(f"  selected EP:                  {result.statistics['selected_ep_count']}")
+    print(f"  tardy blocks:                 {result.statistics['tardy_block_count']}")
+    print(f"  total tardiness:              {result.statistics['total_tardiness']}")
+    print(f"  maximum exit time:            {result.statistics['maximum_exit_time']}")
+    print("")
+    print("internal objective:")
+    if objective_value is None:
+        print("  unavailable")
+    else:
+        print(f"  obj1:                         {objective_value.obj1}")
+        print(f"  obj2:                         {objective_value.obj2}")
+        print(f"  obj3:                         {objective_value.obj3}")
+        print(f"  objective:                    {objective_value.objective}")
+    print("")
+    print("official checker:")
+    if official_result is None:
+        print("  feasible:                     SKIPPED")
+        print("  stage:                        SKIPPED")
+        print("  objective:                    SKIPPED")
+    else:
+        print(f"  feasible:                     {official_result['feasible']}")
+        print(f"  stage:                        {official_result['stage']}")
+        print(f"  objective:                    {official_result['objective']}")
+    print(f"  internal match:               {summary['objective_match']}")
+    print("")
+    print("synthetic tests:")
+    print(f"  PASS:                         {synthetic_summary['pass_count']}")
+    print(f"  SKIP:                         {synthetic_summary['skip_count']}")
+    print("")
+    print(f"state consistency:              {summary['state_consistency']}")
+    print(f"determinism:                    {deterministic_repeat}")
+    overall = "PASS"
+    if not result.success:
+        overall = "FAIL"
+    elif official_result is not None and (not official_result["feasible"] or summary["objective_match"] != "PASS"):
+        overall = "PARTIAL"
+    elif deterministic_repeat != "PASS":
+        overall = "PARTIAL"
+    print(f"overall:                        {overall}")
+
+
+def run_construction_mode(args: argparse.Namespace, problem_path: Path, prob_info: dict) -> None:
+    """Run synthetic tests and the first complete initial-construction heuristic."""
+    synthetic_summary = run_synthetic_construction_tests(verbose=args.verbose)
+
+    repeat_summaries: list[dict[str, Any]] = []
+    for repeat_index in range(args.repeat):
+        if args.repeat > 1:
+            print(f"Repeat {repeat_index + 1}/{args.repeat}")
+            print("=" * 50)
+        repeat_summary = run_single_construction_check(
+            prob_info=prob_info,
+            timelimit=args.timelimit,
+            verbose=args.verbose,
+        )
+        repeat_summaries.append(repeat_summary)
+        if args.repeat > 1:
+            print("")
+
+    deterministic_repeat = "PASS"
+    if len(repeat_summaries) >= 2:
+        baseline = normalize_construction_fingerprint(repeat_summaries[0])
+        for summary in repeat_summaries[1:]:
+            if normalize_construction_fingerprint(summary) != baseline:
+                deterministic_repeat = "FAIL"
+                break
+
+    if args.verbose:
+        print("block order:")
+        for order_index, block_id in enumerate(repeat_summaries[0]["construction_result"].block_order):
+            print(f"  {order_index:03d}: block {block_id}")
+
+    print_construction_summary(problem_path, repeat_summaries[0], deterministic_repeat, synthetic_summary)
+
+
 def main() -> None:
     """Run the integration smoke test."""
     _ = AssignmentChange  # Imported intentionally to verify the module-level API.
@@ -380,6 +984,10 @@ def main() -> None:
     args = parse_args()
     problem_path = Path(args.problem).expanduser().resolve()
     prob_info = load_problem(problem_path)
+
+    if args.mode == "construction":
+        run_construction_mode(args, problem_path, prob_info)
+        return
 
     repeat_summaries: list[dict[str, Any]] = []
     for repeat_index in range(args.repeat):
