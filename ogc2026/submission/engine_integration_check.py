@@ -89,6 +89,12 @@ def parse_args() -> argparse.Namespace:
         default=None,
         help="Maximum final-feasibility EP evaluations per ENTRY in construction mode. Omit for unlimited.",
     )
+    parser.add_argument(
+        "--early-entry-limit",
+        type=int,
+        default=None,
+        help="If set, test only the first K ENTRY candidates in every bay before jumping to each bay tail ENTRY.",
+    )
     parser.add_argument("--repeat", type=int, default=1, help="Number of deterministic repeats.")
     parser.add_argument("--verbose", action="store_true", help="Print per-block details.")
     return parser.parse_args()
@@ -258,7 +264,7 @@ def print_block_cost_profile(result) -> None:
         print(
             f"      budget:       cp_hits={record.cp_budget_hits} ep_hits={record.ep_budget_hits} "
             f"cp_skip={record.cp_candidates_skipped} ep_skip={record.ep_candidates_skipped} "
-            f"tail={record.tail_fallback_used}"
+            f"tail={record.tail_fallback_used} phase={record.selected_phase}"
         )
     print("")
 
@@ -629,6 +635,8 @@ def normalize_construction_fingerprint(summary: dict[str, Any]) -> dict[str, Any
             record.entry_time,
             record.exit_time,
             record.position_source,
+            record.selected_phase,
+            record.selected_entry_original_rank,
         )
         for record in result.placement_records
     )
@@ -676,6 +684,19 @@ def normalize_construction_fingerprint(summary: dict[str, Any]) -> dict[str, Any
             "tail_fallback_failures",
             "blocks_selected_by_tail_fallback",
             "tail_fallback_tardiness",
+            "early_entry_limit",
+            "early_phase_entries_tested",
+            "early_phase_feasibility_calls",
+            "blocks_selected_in_early_phase",
+            "blocks_entering_tail_phase",
+            "tail_phase_bays_tested",
+            "tail_entries_tested",
+            "tail_phase_feasibility_calls",
+            "blocks_selected_by_tail_jump",
+            "blocks_failed_after_tail_phase",
+            "middle_entries_skipped",
+            "estimated_calls_avoided_by_middle_skip",
+            "duplicate_tail_entries_skipped",
             "estimated_saved_feasibility_calls",
         )
         if key in statistics
@@ -1071,6 +1092,55 @@ def run_synthetic_construction_tests(verbose: bool) -> dict[str, Any]:
                     require(ep_budget_result.ep_candidates_skipped > 0, "EP skipped count should be recorded.")
                     mark("EP budget hard cap")
 
+    def run_two_phase_policy_case(
+        *,
+        bay_entries: tuple[tuple[int, ...], ...],
+        feasible_pairs: set[tuple[int, int]],
+        early_limit: int = 5,
+    ):
+        bay_count = len(bay_entries)
+        prob_policy = {
+            "name": f"two_phase_policy_{bay_count}",
+            "bays": [{"width": 4, "height": 4} for _ in range(bay_count)],
+            "blocks": [
+                make_block(
+                    width=1,
+                    height=1,
+                    release_time=0,
+                    processing_time=2,
+                    due_date=20,
+                    workload=1,
+                    bay_preferences=[10 - idx for idx in range(bay_count)],
+                )
+            ],
+        }
+
+        def fake_eval_policy(prob, state, candidate):
+            feasible = (
+                candidate.block_id == 0
+                and candidate.x == 0
+                and candidate.y == 0
+                and (candidate.bay_id, candidate.entry_time) in feasible_pairs
+            )
+            return fake_final_result(candidate, feasible)
+
+        with mock.patch.object(initial_solution_module, "generate_entry_time_candidates", side_effect=bay_entries):
+            with mock.patch.object(initial_solution_module, "generate_corner_points", return_value=((0, 0),)):
+                with mock.patch.object(initial_solution_module, "generate_extreme_points", return_value=()):
+                    with mock.patch.object(
+                        initial_solution_module,
+                        "_load_construction_dependencies",
+                        return_value=(fake_eval_policy, objective_delta_fn, objective_value_fn),
+                    ):
+                        return construct_initial_solution(
+                            prob_policy,
+                            timelimit=5.0,
+                            max_cp_tests_per_entry=20,
+                            max_ep_tests_per_entry=20,
+                            early_entry_limit=early_limit,
+                            verbose=False,
+                        )
+
     with mock.patch.object(initial_solution_module, "generate_entry_time_candidates", return_value=(0,)):
         with mock.patch.object(
             initial_solution_module,
@@ -1150,6 +1220,73 @@ def run_synthetic_construction_tests(verbose: bool) -> dict[str, Any]:
                     else:
                         skipped.append("tail fallback protected success: synthetic patch case was not stable enough.")
 
+    result_two_phase_preferred_early = run_two_phase_policy_case(
+        bay_entries=((0, 4, 8, 10, 12, 20, 30), (0, 6, 9, 12, 15, 18, 24)),
+        feasible_pairs={(0, 0)},
+    )
+    require(result_two_phase_preferred_early.success, "Preferred-bay early success should succeed.")
+    require(result_two_phase_preferred_early.placement_records[0].selected_phase == "EARLY", "Expected EARLY phase selection.")
+    require(result_two_phase_preferred_early.placement_records[0].entered_tail_phase is False, "Tail phase should not run.")
+    require(result_two_phase_preferred_early.placement_records[0].selected_bay_id == 0, "Preferred bay early candidate should win.")
+    mark("two-phase preferred bay early success")
+
+    result_two_phase_second_early = run_two_phase_policy_case(
+        bay_entries=((0, 4, 8, 10, 12, 20, 30), (0, 6, 9, 12, 15, 18, 24)),
+        feasible_pairs={(0, 30), (1, 0)},
+    )
+    require(result_two_phase_second_early.success, "Second-bay early success case should succeed.")
+    require(result_two_phase_second_early.placement_records[0].selected_phase == "EARLY", "Expected EARLY phase selection.")
+    require(result_two_phase_second_early.placement_records[0].selected_bay_id == 1, "Second bay early candidate should beat preferred-bay tail.")
+    require(result_two_phase_second_early.placement_records[0].entered_tail_phase is False, "Tail phase should not run after early success.")
+    mark("two-phase all bays early before any tail")
+
+    result_two_phase_preferred_tail = run_two_phase_policy_case(
+        bay_entries=((0, 4, 8, 10, 12, 20, 30), (0, 6, 9, 12, 15, 18, 24)),
+        feasible_pairs={(0, 30)},
+    )
+    require(result_two_phase_preferred_tail.success, "Preferred-bay tail success case should succeed.")
+    require(result_two_phase_preferred_tail.placement_records[0].selected_phase == "TAIL", "Expected TAIL phase selection.")
+    require(result_two_phase_preferred_tail.placement_records[0].selected_by_tail_jump is True, "Tail jump flag should be set.")
+    require(result_two_phase_preferred_tail.placement_records[0].selected_bay_id == 0, "Preferred bay tail should be selected.")
+    mark("two-phase preferred bay tail success")
+
+    result_two_phase_second_tail = run_two_phase_policy_case(
+        bay_entries=((0, 4, 8, 10, 12, 20, 30), (0, 6, 9, 12, 15, 18, 24)),
+        feasible_pairs={(1, 24)},
+    )
+    require(result_two_phase_second_tail.success, "Second-bay tail success case should succeed.")
+    require(result_two_phase_second_tail.placement_records[0].selected_phase == "TAIL", "Expected TAIL phase selection.")
+    require(result_two_phase_second_tail.placement_records[0].selected_bay_id == 1, "Second bay tail should be selected after first tail fails.")
+    mark("two-phase second tail success")
+
+    result_two_phase_duplicate_tail = run_two_phase_policy_case(
+        bay_entries=((0, 10),),
+        feasible_pairs=set(),
+    )
+    require(result_two_phase_duplicate_tail.success is False, "Duplicate-tail skip case should fail cleanly.")
+    require(result_two_phase_duplicate_tail.statistics["duplicate_tail_entries_skipped"] == 1, "Duplicate tail skip should be counted once.")
+    require(result_two_phase_duplicate_tail.statistics["tail_entries_tested"] == 0, "Duplicate tail should not be re-tested.")
+    mark("two-phase duplicate tail skip")
+
+    result_two_phase_middle_skip = run_two_phase_policy_case(
+        bay_entries=((0, 1, 2, 3, 4, 5, 6),),
+        feasible_pairs={(0, 5), (0, 6)},
+    )
+    require(result_two_phase_middle_skip.success, "Middle-skip probe should still succeed via tail.")
+    require(result_two_phase_middle_skip.placement_records[0].selected_phase == "TAIL", "Middle feasible ENTRY should be skipped in favor of tail.")
+    require(result_two_phase_middle_skip.placement_records[0].entry_time == 6, "Tail ENTRY should be selected.")
+    require(result_two_phase_middle_skip.placement_records[0].middle_entries_skipped == 1, "Exactly one middle ENTRY should be skipped.")
+    mark("two-phase middle entry skipped")
+
+    result_two_phase_all_fail = run_two_phase_policy_case(
+        bay_entries=((0, 4, 8, 10, 12, 20, 30), (0, 6, 9, 12, 15, 18, 24)),
+        feasible_pairs=set(),
+    )
+    require(result_two_phase_all_fail.success is False, "All-fail two-phase case should stop with failure.")
+    require(result_two_phase_all_fail.failure_reason == "NO_FEASIBLE_ASSIGNMENT", "All-fail case should report NO_FEASIBLE_ASSIGNMENT.")
+    require(result_two_phase_all_fail.state.assignments == {}, "Failed two-phase case should not mutate the state.")
+    mark("two-phase all early and tail fail")
+
     result_unlimited_a = construct_initial_solution(prob_tail, timelimit=5.0, verbose=False)
     result_unlimited_b = construct_initial_solution(
         prob_tail,
@@ -1164,6 +1301,28 @@ def run_synthetic_construction_tests(verbose: bool) -> dict[str, Any]:
         "Explicit unlimited mode should preserve v1 behavior.",
     )
     mark("explicit unlimited mode")
+
+    result_legacy_default = construct_initial_solution(
+        prob_tail,
+        timelimit=5.0,
+        max_cp_tests_per_entry=20,
+        max_ep_tests_per_entry=20,
+        verbose=False,
+    )
+    result_legacy_none = construct_initial_solution(
+        prob_tail,
+        timelimit=5.0,
+        max_cp_tests_per_entry=20,
+        max_ep_tests_per_entry=20,
+        early_entry_limit=None,
+        verbose=False,
+    )
+    require(
+        normalize_construction_fingerprint({"construction_result": result_legacy_default, "official_result": None})
+        == normalize_construction_fingerprint({"construction_result": result_legacy_none, "official_result": None}),
+        "early_entry_limit=None should preserve legacy full-entry mode.",
+    )
+    mark("legacy full-entry mode preserved")
 
     result_budget_repeat_a = construct_initial_solution(
         prob_tail,
@@ -1186,6 +1345,25 @@ def run_synthetic_construction_tests(verbose: bool) -> dict[str, Any]:
     )
     mark("budgeted deterministic repeat")
 
+    result_two_phase_repeat_a = run_two_phase_policy_case(
+        bay_entries=((0, 4, 8, 10, 12, 20, 30), (0, 6, 9, 12, 15, 18, 24)),
+        feasible_pairs={(0, 30)},
+    )
+    result_two_phase_repeat_b = run_two_phase_policy_case(
+        bay_entries=((0, 4, 8, 10, 12, 20, 30), (0, 6, 9, 12, 15, 18, 24)),
+        feasible_pairs={(0, 30)},
+    )
+    require(
+        normalize_construction_fingerprint({"construction_result": result_two_phase_repeat_a, "official_result": None})
+        == normalize_construction_fingerprint({"construction_result": result_two_phase_repeat_b, "official_result": None}),
+        "Two-phase K=5 mode should remain deterministic.",
+    )
+    require(
+        result_two_phase_repeat_a.placement_records[0].selected_phase == result_two_phase_repeat_b.placement_records[0].selected_phase,
+        "Deterministic repeat should preserve the selected phase.",
+    )
+    mark("two-phase deterministic repeat")
+
     return {
         "passed": tuple(passed),
         "skipped": tuple(skipped),
@@ -1200,6 +1378,7 @@ def run_single_construction_check(
     verbose: bool,
     max_cp_per_entry: int | None,
     max_ep_per_entry: int | None,
+    early_entry_limit: int | None,
 ) -> dict[str, Any]:
     """Run one deterministic initial-construction check."""
     construction_result = construct_initial_solution(
@@ -1207,6 +1386,7 @@ def run_single_construction_check(
         timelimit=timelimit,
         max_cp_tests_per_entry=max_cp_per_entry,
         max_ep_tests_per_entry=max_ep_per_entry,
+        early_entry_limit=early_entry_limit,
         verbose=verbose,
     )
     state_consistency = "PASS"
@@ -1251,6 +1431,7 @@ def print_construction_summary(
     synthetic_summary: dict[str, Any],
     max_cp_per_entry: int | None,
     max_ep_per_entry: int | None,
+    early_entry_limit: int | None,
 ) -> None:
     """Print the final summary for construction mode."""
     result = summary["construction_result"]
@@ -1279,6 +1460,22 @@ def print_construction_summary(
     print("space policy:                   CP -> projected EP")
     print("tardiness allowed:              yes")
     print("")
+    print("construction policy:")
+    print("  block order:                  EDD + LPT")
+    print("  bay order:                    preference-first")
+    print(f"  CP budget per ENTRY:          {format_budget_value(max_cp_per_entry)}")
+    print(f"  EP budget per ENTRY:          {format_budget_value(max_ep_per_entry)}")
+    print(f"  early ENTRY limit per bay:    {format_budget_value(early_entry_limit)}")
+    if early_entry_limit is None:
+        print("  phase 1:                      legacy full ENTRY search")
+        print("  phase 2:                      legacy explicit tail fallback")
+        print("  middle ENTRY search:          enabled")
+    else:
+        print("  phase 1:                      all bays early search")
+        print("  phase 2:                      all bays tail search")
+        print("  middle ENTRY search:          disabled")
+    print("  signature compression:        disabled")
+    print("")
     print("space evaluation budget:")
     print(f"  CP per ENTRY:                 {format_budget_value(max_cp_per_entry)}")
     print(f"  EP per ENTRY:                 {format_budget_value(max_ep_per_entry)}")
@@ -1297,6 +1494,18 @@ def print_construction_summary(
     print("construction statistics:")
     print(f"  bays tested:                  {stats['bays_tested']}")
     print(f"  entry candidates tested:      {stats['entry_candidates_tested']}")
+    print(f"  early-phase entries tested:   {stats['early_phase_entries_tested']}")
+    print(f"  early-phase feasibility:      {stats['early_phase_feasibility_calls']}")
+    print(f"  blocks selected EARLY:        {stats['blocks_selected_in_early_phase']}")
+    print(f"  blocks entering tail:         {stats['blocks_entering_tail_phase']}")
+    print(f"  tail-phase bays tested:       {stats['tail_phase_bays_tested']}")
+    print(f"  tail-phase entries tested:    {stats['tail_entries_tested']}")
+    print(f"  tail-phase feasibility:       {stats['tail_phase_feasibility_calls']}")
+    print(f"  blocks selected TAIL:         {stats['blocks_selected_by_tail_jump']}")
+    print(f"  blocks failed after tail:     {stats['blocks_failed_after_tail_phase']}")
+    print(f"  middle entries skipped:       {stats['middle_entries_skipped']}")
+    print(f"  est. calls avoided by skip:   {stats['estimated_calls_avoided_by_middle_skip']}")
+    print(f"  duplicate tail skips:         {stats['duplicate_tail_entries_skipped']}")
     print(f"  CP generated / tested:        {stats['corner_points_generated']} / {stats['corner_points_tested']}")
     print(f"  EP generated / tested:        {stats['extreme_points_generated']} / {stats['extreme_points_tested']}")
     print(f"  feasibility calls:            {stats['final_feasibility_calls']}")
@@ -1373,6 +1582,7 @@ def run_construction_mode(args: argparse.Namespace, problem_path: Path, prob_inf
             verbose=args.verbose,
             max_cp_per_entry=args.max_cp_per_entry,
             max_ep_per_entry=args.max_ep_per_entry,
+            early_entry_limit=args.early_entry_limit,
         )
         repeat_summaries.append(repeat_summary)
         if args.repeat > 1:
@@ -1398,6 +1608,7 @@ def run_construction_mode(args: argparse.Namespace, problem_path: Path, prob_inf
         synthetic_summary,
         args.max_cp_per_entry,
         args.max_ep_per_entry,
+        args.early_entry_limit,
     )
 
 

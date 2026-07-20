@@ -780,12 +780,26 @@ class PlacementRecord:
     tested_position_candidates: int
     feasibility_calls: int
     selected_entry_index: int | None = None
+    selected_entry_original_rank: int | None = None
     first_success_cp_rank: int | None = None
     first_success_ep_rank: int | None = None
     cp_budget_hits: int = 0
     ep_budget_hits: int = 0
     cp_candidates_skipped: int = 0
     ep_candidates_skipped: int = 0
+    early_entry_limit: int | None = None
+    bays_early_tested: int = 0
+    early_entries_tested: int = 0
+    early_phase_calls: int = 0
+    entered_tail_phase: bool = False
+    tail_bays_tested: int = 0
+    tail_entries_tested: int = 0
+    tail_phase_calls: int = 0
+    selected_phase: str = "NONE"
+    selected_by_tail_jump: bool = False
+    selected_bay_preference_rank: int | None = None
+    middle_entries_skipped: int = 0
+    tail_tardiness: float | None = None
     tail_fallback_used: bool = False
     regular_search_failed_before_tail: bool = False
     feasibility_calls_saved_estimate: int = 0
@@ -834,11 +848,25 @@ class BlockDiagnosticRecord:
     entry_time: int | None
     exit_time: int | None
     selected_entry_index: int | None
+    selected_entry_original_rank: int | None
     selected_entry_candidates: int | None
     first_success_cp_rank: int | None
     first_success_ep_rank: int | None
     tardiness: float | None
     position_source: str | None
+    early_entry_limit: int | None
+    bays_early_tested: int
+    early_entries_tested: int
+    early_phase_calls: int
+    entered_tail_phase: bool
+    tail_bays_tested: int
+    tail_entries_tested: int
+    tail_phase_calls: int
+    selected_phase: str
+    selected_by_tail_jump: bool
+    selected_bay_preference_rank: int | None
+    middle_entries_skipped: int
+    tail_tardiness: float | None
     tail_fallback_used: bool
     regular_search_failed_before_tail: bool
     tested_bays: int
@@ -906,6 +934,11 @@ class _BaySearchResult:
     selected_entry_time: int | None
     first_success_cp_rank: int | None
     first_success_ep_rank: int | None
+    selected_phase: str
+    early_phase_entries_tested: int
+    early_phase_feasibility_calls: int
+    tail_phase_entries_tested: int
+    tail_phase_feasibility_calls: int
     tail_fallback_used: bool
     regular_search_failed_before_tail: bool
     entry_attempts: tuple[EntryAttemptRecord, ...]
@@ -927,6 +960,7 @@ def _make_initial_statistics(
     *,
     max_cp_tests_per_entry: int | None,
     max_ep_tests_per_entry: int | None,
+    early_entry_limit: int | None = None,
 ) -> dict[str, Any]:
     """Create a mutable statistics dictionary for one construction run."""
     return {
@@ -954,6 +988,7 @@ def _make_initial_statistics(
         "maximum_exit_time": 0,
         "cp_budget_limit": max_cp_tests_per_entry,
         "ep_budget_limit": max_ep_tests_per_entry,
+        "early_entry_limit": early_entry_limit,
         "cp_budget_hits": 0,
         "ep_budget_hits": 0,
         "cp_candidates_skipped_by_budget": 0,
@@ -967,6 +1002,18 @@ def _make_initial_statistics(
         "tail_fallback_failures": 0,
         "blocks_selected_by_tail_fallback": 0,
         "tail_fallback_tardiness": 0.0,
+        "early_phase_entries_tested": 0,
+        "early_phase_feasibility_calls": 0,
+        "blocks_selected_in_early_phase": 0,
+        "blocks_entering_tail_phase": 0,
+        "tail_phase_bays_tested": 0,
+        "tail_entries_tested": 0,
+        "tail_phase_feasibility_calls": 0,
+        "blocks_selected_by_tail_jump": 0,
+        "blocks_failed_after_tail_phase": 0,
+        "middle_entries_skipped": 0,
+        "estimated_calls_avoided_by_middle_skip": 0,
+        "duplicate_tail_entries_skipped": 0,
         "estimated_saved_feasibility_calls": 0,
     }
 
@@ -1275,6 +1322,14 @@ def generate_entry_time_candidates(
     return tuple(sorted(candidate_times))
 
 
+def _validate_early_entry_limit(early_entry_limit: int | None) -> None:
+    """Validate the optional early-entry limit for two-phase construction mode."""
+    if early_entry_limit is None:
+        return
+    if not isinstance(early_entry_limit, int) or early_entry_limit <= 0:
+        raise ValueError("early_entry_limit must be a positive integer or None.")
+
+
 def generate_corner_points(
     prob_info: dict,
     state: SolutionState,
@@ -1387,6 +1442,11 @@ def _find_earliest_feasible_assignment_in_bay_detailed(
     statistics: dict[str, Any],
     max_cp_tests_per_entry: int | None = None,
     max_ep_tests_per_entry: int | None = None,
+    all_entry_candidates: tuple[int, ...] | None = None,
+    search_entry_candidates: tuple[int, ...] | None = None,
+    enable_tail_fallback: bool = True,
+    mark_entry_attempt_as_tail: bool = False,
+    count_generated_candidates: bool = True,
 ) -> _BaySearchResult:
     """Return the earliest feasible assignment details for one block in one bay."""
     evaluate_final_candidate_feasibility, _, _ = _load_construction_dependencies()
@@ -1394,11 +1454,22 @@ def _find_earliest_feasible_assignment_in_bay_detailed(
     block_data = _get_block_data(prob_info, block_id)
     processing_time = _get_processing_time(block_data, block_id)
     bay_width, bay_height = _get_bay_dimensions(prob_info, bay_id)
-    entry_candidates = generate_entry_time_candidates(prob_info, state, block_id, bay_id)
+    original_entry_candidates = (
+        generate_entry_time_candidates(prob_info, state, block_id, bay_id)
+        if all_entry_candidates is None
+        else tuple(all_entry_candidates)
+    )
+    entry_candidates = (
+        original_entry_candidates
+        if search_entry_candidates is None
+        else tuple(search_entry_candidates)
+    )
+    entry_rank_lookup = {entry_time: index for index, entry_time in enumerate(original_entry_candidates, start=1)}
+    total_entry_candidates = len(original_entry_candidates)
     orientation_bboxes = _get_orientation_bbox_cache(prob_info, block_id)
 
     counts = {
-        "entry_candidates_generated": len(entry_candidates),
+        "entry_candidates_generated": total_entry_candidates if count_generated_candidates else 0,
         "entry_candidates_tested": 0,
         "orientation_candidates_tested": 0,
         "corner_points_generated": 0,
@@ -1415,7 +1486,10 @@ def _find_earliest_feasible_assignment_in_bay_detailed(
     failure_stage_counts: Counter[str] = Counter()
     failure_reason_counts: Counter[str] = Counter()
     entry_attempts: list[EntryAttemptRecord] = []
-    statistics["entry_candidates_generated"] += len(entry_candidates)
+    explicit_tail_entries_tested = 0
+    explicit_tail_feasibility_calls = 0
+    if count_generated_candidates:
+        statistics["entry_candidates_generated"] += total_entry_candidates
 
     def build_result(
         assignment: Assignment | None,
@@ -1429,6 +1503,16 @@ def _find_earliest_feasible_assignment_in_bay_detailed(
         tail_fallback_used: bool = False,
         regular_search_failed_before_tail: bool = False,
     ) -> _BaySearchResult:
+        if mark_entry_attempt_as_tail:
+            early_entries_tested = 0
+            early_calls = 0
+            tail_entries_tested = counts["entry_candidates_tested"] + explicit_tail_entries_tested
+            tail_calls = counts["feasibility_calls"] + explicit_tail_feasibility_calls
+        else:
+            early_entries_tested = counts["entry_candidates_tested"]
+            early_calls = counts["feasibility_calls"] - explicit_tail_feasibility_calls
+            tail_entries_tested = explicit_tail_entries_tested
+            tail_calls = explicit_tail_feasibility_calls
         return _BaySearchResult(
             assignment=assignment,
             position_source=position_source,
@@ -1438,6 +1522,15 @@ def _find_earliest_feasible_assignment_in_bay_detailed(
             selected_entry_time=selected_entry_time,
             first_success_cp_rank=first_success_cp_rank,
             first_success_ep_rank=first_success_ep_rank,
+            selected_phase=(
+                "TAIL"
+                if assignment is not None and (tail_fallback_used or mark_entry_attempt_as_tail)
+                else ("EARLY" if assignment is not None else "NONE")
+            ),
+            early_phase_entries_tested=early_entries_tested,
+            early_phase_feasibility_calls=early_calls,
+            tail_phase_entries_tested=tail_entries_tested,
+            tail_phase_feasibility_calls=tail_calls,
             tail_fallback_used=tail_fallback_used,
             regular_search_failed_before_tail=regular_search_failed_before_tail,
             entry_attempts=tuple(entry_attempts),
@@ -1454,6 +1547,7 @@ def _find_earliest_feasible_assignment_in_bay_detailed(
         counts["entry_candidates_tested"] += 1
         statistics["entry_candidates_tested"] += 1
         exit_time = entry_time + processing_time
+        original_entry_index = entry_rank_lookup[entry_time]
         cp_tested_count = 0
         ep_tested_count = 0
         cp_budget_hit = False
@@ -1466,11 +1560,11 @@ def _find_earliest_feasible_assignment_in_bay_detailed(
                 entry_attempts.append(
                     EntryAttemptRecord(
                         bay_id=bay_id,
-                        entry_index=entry_index,
-                        total_entry_candidates=len(entry_candidates),
+                        entry_index=original_entry_index,
+                        total_entry_candidates=total_entry_candidates,
                         entry_time=entry_time,
                         exit_time=exit_time,
-                        is_tail_fallback=False,
+                        is_tail_fallback=mark_entry_attempt_as_tail,
                         cp_tested_count=cp_tested_count,
                         ep_tested_count=ep_tested_count,
                         cp_budget_hit=cp_budget_hit,
@@ -1516,11 +1610,11 @@ def _find_earliest_feasible_assignment_in_bay_detailed(
                         entry_attempts.append(
                             EntryAttemptRecord(
                                 bay_id=bay_id,
-                                entry_index=entry_index,
-                                total_entry_candidates=len(entry_candidates),
+                                entry_index=original_entry_index,
+                                total_entry_candidates=total_entry_candidates,
                                 entry_time=entry_time,
                                 exit_time=exit_time,
-                                is_tail_fallback=False,
+                                is_tail_fallback=mark_entry_attempt_as_tail,
                                 cp_tested_count=cp_tested_count,
                                 ep_tested_count=ep_tested_count,
                                 cp_budget_hit=cp_budget_hit,
@@ -1567,11 +1661,11 @@ def _find_earliest_feasible_assignment_in_bay_detailed(
                         entry_attempts.append(
                             EntryAttemptRecord(
                                 bay_id=bay_id,
-                                entry_index=entry_index,
-                                total_entry_candidates=len(entry_candidates),
+                                entry_index=original_entry_index,
+                                total_entry_candidates=total_entry_candidates,
                                 entry_time=entry_time,
                                 exit_time=exit_time,
-                                is_tail_fallback=False,
+                                is_tail_fallback=mark_entry_attempt_as_tail,
                                 cp_tested_count=cp_tested_count,
                                 ep_tested_count=ep_tested_count,
                                 cp_budget_hit=cp_budget_hit,
@@ -1589,7 +1683,7 @@ def _find_earliest_feasible_assignment_in_bay_detailed(
                             candidate,
                             "CP",
                             timed_out=False,
-                            selected_entry_index=entry_index,
+                            selected_entry_index=original_entry_index,
                             selected_entry_time=entry_time,
                             first_success_cp_rank=cp_tested_count,
                         )
@@ -1627,11 +1721,11 @@ def _find_earliest_feasible_assignment_in_bay_detailed(
                         entry_attempts.append(
                             EntryAttemptRecord(
                                 bay_id=bay_id,
-                                entry_index=entry_index,
-                                total_entry_candidates=len(entry_candidates),
+                                entry_index=original_entry_index,
+                                total_entry_candidates=total_entry_candidates,
                                 entry_time=entry_time,
                                 exit_time=exit_time,
-                                is_tail_fallback=False,
+                                is_tail_fallback=mark_entry_attempt_as_tail,
                                 cp_tested_count=cp_tested_count,
                                 ep_tested_count=ep_tested_count,
                                 cp_budget_hit=cp_budget_hit,
@@ -1678,11 +1772,11 @@ def _find_earliest_feasible_assignment_in_bay_detailed(
                         entry_attempts.append(
                             EntryAttemptRecord(
                                 bay_id=bay_id,
-                                entry_index=entry_index,
-                                total_entry_candidates=len(entry_candidates),
+                                entry_index=original_entry_index,
+                                total_entry_candidates=total_entry_candidates,
                                 entry_time=entry_time,
                                 exit_time=exit_time,
-                                is_tail_fallback=False,
+                                is_tail_fallback=mark_entry_attempt_as_tail,
                                 cp_tested_count=cp_tested_count,
                                 ep_tested_count=ep_tested_count,
                                 cp_budget_hit=cp_budget_hit,
@@ -1700,7 +1794,7 @@ def _find_earliest_feasible_assignment_in_bay_detailed(
                             candidate,
                             "EP",
                             timed_out=False,
-                            selected_entry_index=entry_index,
+                            selected_entry_index=original_entry_index,
                             selected_entry_time=entry_time,
                             first_success_ep_rank=ep_tested_count,
                         )
@@ -1719,11 +1813,11 @@ def _find_earliest_feasible_assignment_in_bay_detailed(
         entry_attempts.append(
             EntryAttemptRecord(
                 bay_id=bay_id,
-                entry_index=entry_index,
-                total_entry_candidates=len(entry_candidates),
+                entry_index=original_entry_index,
+                total_entry_candidates=total_entry_candidates,
                 entry_time=entry_time,
                 exit_time=exit_time,
-                is_tail_fallback=False,
+                is_tail_fallback=mark_entry_attempt_as_tail,
                 cp_tested_count=cp_tested_count,
                 ep_tested_count=ep_tested_count,
                 cp_budget_hit=cp_budget_hit,
@@ -1738,11 +1832,12 @@ def _find_earliest_feasible_assignment_in_bay_detailed(
             )
         )
 
-    if budget_mode_enabled and entry_candidates:
-        tail_entry_index = len(entry_candidates)
+    if budget_mode_enabled and entry_candidates and enable_tail_fallback:
+        tail_entry_index = entry_rank_lookup[entry_candidates[-1]]
         tail_entry_time = entry_candidates[-1]
         tail_exit_time = tail_entry_time + processing_time
         statistics["tail_fallback_attempts"] += 1
+        explicit_tail_entries_tested = 1
 
         for orient_idx in range(_get_num_orientations(block_data, block_id)):
             if _check_deadline(deadline):
@@ -1768,6 +1863,7 @@ def _find_earliest_feasible_assignment_in_bay_detailed(
             counts["corner_points_tested"] += 1
             counts["tested_position_candidates"] += 1
             counts["feasibility_calls"] += 1
+            explicit_tail_feasibility_calls += 1
             statistics["corner_points_generated"] += 1
             statistics["corner_points_tested"] += 1
             statistics["tested_position_candidates"] = statistics.get("tested_position_candidates", 0) + 1
@@ -1789,7 +1885,7 @@ def _find_earliest_feasible_assignment_in_bay_detailed(
                     EntryAttemptRecord(
                         bay_id=bay_id,
                         entry_index=tail_entry_index,
-                        total_entry_candidates=len(entry_candidates),
+                        total_entry_candidates=total_entry_candidates,
                         entry_time=tail_entry_time,
                         exit_time=tail_exit_time,
                         is_tail_fallback=True,
@@ -1827,7 +1923,7 @@ def _find_earliest_feasible_assignment_in_bay_detailed(
         None,
         timed_out=False,
         tail_fallback_used=False,
-        regular_search_failed_before_tail=budget_mode_enabled,
+        regular_search_failed_before_tail=(budget_mode_enabled and enable_tail_fallback),
     )
 
 
@@ -1861,10 +1957,12 @@ def construct_initial_solution(
     *,
     max_cp_tests_per_entry: int | None = None,
     max_ep_tests_per_entry: int | None = None,
+    early_entry_limit: int | None = None,
     verbose: bool = False,
 ) -> InitialConstructionResult:
     """Construct the first complete feasible initial solution with an EDD+LPT heuristic."""
     _, compute_objective_delta, compute_objective_value = _load_construction_dependencies()
+    _validate_early_entry_limit(early_entry_limit)
 
     start_time = time.perf_counter()
     deadline = start_time + max(0.0, float(timelimit))
@@ -1873,12 +1971,18 @@ def construct_initial_solution(
     statistics = _make_initial_statistics(
         max_cp_tests_per_entry=max_cp_tests_per_entry,
         max_ep_tests_per_entry=max_ep_tests_per_entry,
+        early_entry_limit=early_entry_limit,
     )
     placement_records: list[PlacementRecord] = []
     block_diagnostics: list[BlockDiagnosticRecord] = []
     failed_block_id: int | None = None
     failure_reason: str | None = None
     timed_out = False
+    middle_skip_call_cap = (
+        (max_cp_tests_per_entry + max_ep_tests_per_entry)
+        if max_cp_tests_per_entry is not None and max_ep_tests_per_entry is not None
+        else 0
+    )
 
     for order_index, block_id in enumerate(block_order):
         if _check_deadline(deadline):
@@ -1894,13 +1998,30 @@ def construct_initial_solution(
         processing_time = _get_processing_time(block_data, block_id)
         release_time = _get_release_time(block_data, block_id)
         preference_ordered_bays = get_preference_ordered_bays(prob_info, block_id)
+        bay_preference_rank_lookup = {
+            bay_id: bay_rank
+            for bay_rank, bay_id in enumerate(preference_ordered_bays, start=1)
+        }
 
         selected_assignment: Assignment | None = None
         selected_position_source: str | None = None
         selected_entry_index: int | None = None
+        selected_entry_original_rank: int | None = None
         selected_entry_candidates: int | None = None
         first_success_cp_rank: int | None = None
         first_success_ep_rank: int | None = None
+        selected_phase = "NONE"
+        selected_by_tail_jump = False
+        selected_bay_preference_rank: int | None = None
+        early_entry_limit_used = early_entry_limit
+        bays_early_tested = 0
+        early_entries_tested = 0
+        early_phase_calls = 0
+        entered_tail_phase = False
+        tail_bays_tested = 0
+        tail_entries_tested = 0
+        tail_phase_calls = 0
+        middle_entries_skipped = 0
         tail_fallback_used = False
         regular_search_failed_before_tail = False
         tested_bays = 0
@@ -1921,25 +2042,27 @@ def construct_initial_solution(
         block_failure_reason_counts: Counter[str] = Counter()
         block_entry_attempts: list[EntryAttemptRecord] = []
 
-        for bay_id in preference_ordered_bays:
-            if _check_deadline(deadline):
-                failed_block_id = block_id
-                failure_reason = "TIME_LIMIT"
-                timed_out = True
-                break
+        def absorb_bay_search(bay_search: _BaySearchResult, *, phase_label: str) -> None:
+            nonlocal generated_entry_candidates
+            nonlocal tested_time_candidates
+            nonlocal orientation_candidates_tested
+            nonlocal corner_points_generated
+            nonlocal corner_points_tested
+            nonlocal extreme_points_generated
+            nonlocal extreme_points_tested
+            nonlocal tested_position_candidates
+            nonlocal feasibility_calls
+            nonlocal cp_budget_hits
+            nonlocal ep_budget_hits
+            nonlocal cp_candidates_skipped
+            nonlocal ep_candidates_skipped
+            nonlocal bays_early_tested
+            nonlocal early_entries_tested
+            nonlocal early_phase_calls
+            nonlocal tail_bays_tested
+            nonlocal tail_entries_tested
+            nonlocal tail_phase_calls
 
-            statistics["bays_tested"] += 1
-            tested_bays += 1
-            bay_search = _find_earliest_feasible_assignment_in_bay_detailed(
-                prob_info,
-                state,
-                block_id,
-                bay_id,
-                deadline=deadline,
-                statistics=statistics,
-                max_cp_tests_per_entry=max_cp_tests_per_entry,
-                max_ep_tests_per_entry=max_ep_tests_per_entry,
-            )
             generated_entry_candidates += bay_search.entry_candidates_generated
             tested_time_candidates += bay_search.entry_candidates_tested
             orientation_candidates_tested += bay_search.orientation_candidates_tested
@@ -1957,22 +2080,193 @@ def construct_initial_solution(
             block_failure_reason_counts.update(bay_search.failure_reason_counts)
             block_entry_attempts.extend(bay_search.entry_attempts)
 
-            if bay_search.timed_out:
-                failed_block_id = block_id
-                failure_reason = "TIME_LIMIT"
-                timed_out = True
-                break
+            if phase_label == "EARLY":
+                bays_early_tested += 1
+                early_entries_tested += bay_search.early_phase_entries_tested
+                early_phase_calls += bay_search.early_phase_feasibility_calls
+                statistics["early_phase_entries_tested"] += bay_search.early_phase_entries_tested
+                statistics["early_phase_feasibility_calls"] += bay_search.early_phase_feasibility_calls
+            else:
+                tail_bays_tested += 1
+                tail_entries_tested += bay_search.tail_phase_entries_tested
+                tail_phase_calls += bay_search.tail_phase_feasibility_calls
+                statistics["tail_phase_bays_tested"] += 1
+                statistics["tail_entries_tested"] += bay_search.tail_phase_entries_tested
+                statistics["tail_phase_feasibility_calls"] += bay_search.tail_phase_feasibility_calls
 
-            if bay_search.assignment is not None:
-                selected_assignment = bay_search.assignment
-                selected_position_source = bay_search.position_source
-                selected_entry_index = bay_search.selected_entry_index
-                selected_entry_candidates = bay_search.entry_candidates_generated
-                first_success_cp_rank = bay_search.first_success_cp_rank
-                first_success_ep_rank = bay_search.first_success_ep_rank
-                tail_fallback_used = bay_search.tail_fallback_used
-                regular_search_failed_before_tail = bay_search.regular_search_failed_before_tail
-                break
+        if early_entry_limit is None:
+            for bay_id in preference_ordered_bays:
+                if _check_deadline(deadline):
+                    failed_block_id = block_id
+                    failure_reason = "TIME_LIMIT"
+                    timed_out = True
+                    break
+
+                statistics["bays_tested"] += 1
+                tested_bays += 1
+                bay_search = _find_earliest_feasible_assignment_in_bay_detailed(
+                    prob_info,
+                    state,
+                    block_id,
+                    bay_id,
+                    deadline=deadline,
+                    statistics=statistics,
+                    max_cp_tests_per_entry=max_cp_tests_per_entry,
+                    max_ep_tests_per_entry=max_ep_tests_per_entry,
+                )
+                absorb_bay_search(bay_search, phase_label="EARLY")
+                tail_entries_tested += bay_search.tail_phase_entries_tested
+                tail_phase_calls += bay_search.tail_phase_feasibility_calls
+                if bay_search.tail_phase_entries_tested > 0:
+                    entered_tail_phase = True
+                    tail_bays_tested += 1
+                    statistics["tail_phase_bays_tested"] += 1
+                    statistics["tail_entries_tested"] += bay_search.tail_phase_entries_tested
+                    statistics["tail_phase_feasibility_calls"] += bay_search.tail_phase_feasibility_calls
+
+                if bay_search.timed_out:
+                    failed_block_id = block_id
+                    failure_reason = "TIME_LIMIT"
+                    timed_out = True
+                    break
+
+                if bay_search.assignment is not None:
+                    selected_assignment = bay_search.assignment
+                    selected_position_source = bay_search.position_source
+                    selected_entry_index = bay_search.selected_entry_index
+                    selected_entry_original_rank = bay_search.selected_entry_index
+                    selected_entry_candidates = bay_search.entry_candidates_generated
+                    first_success_cp_rank = bay_search.first_success_cp_rank
+                    first_success_ep_rank = bay_search.first_success_ep_rank
+                    tail_fallback_used = bay_search.tail_fallback_used
+                    regular_search_failed_before_tail = bay_search.regular_search_failed_before_tail
+                    selected_phase = bay_search.selected_phase
+                    selected_bay_preference_rank = bay_preference_rank_lookup[bay_id]
+                    break
+        else:
+            bay_contexts: list[dict[str, Any]] = []
+            for bay_rank, bay_id in enumerate(preference_ordered_bays, start=1):
+                all_entries = generate_entry_time_candidates(prob_info, state, block_id, bay_id)
+                early_entries = all_entries[:early_entry_limit]
+                tail_entry_time = all_entries[-1]
+                duplicate_tail = tail_entry_time in early_entries
+                skipped_middle = max(0, len(all_entries) - len(early_entries) - (0 if duplicate_tail else 1))
+                bay_contexts.append(
+                    {
+                        "bay_id": bay_id,
+                        "all_entries": all_entries,
+                        "early_entries": early_entries,
+                        "tail_entry_time": tail_entry_time,
+                        "tail_duplicate": duplicate_tail,
+                        "middle_entries_skipped": skipped_middle,
+                        "preference_rank": bay_rank,
+                    }
+                )
+
+            for bay_context in bay_contexts:
+                if _check_deadline(deadline):
+                    failed_block_id = block_id
+                    failure_reason = "TIME_LIMIT"
+                    timed_out = True
+                    break
+
+                statistics["bays_tested"] += 1
+                tested_bays += 1
+                bay_search = _find_earliest_feasible_assignment_in_bay_detailed(
+                    prob_info,
+                    state,
+                    block_id,
+                    bay_context["bay_id"],
+                    deadline=deadline,
+                    statistics=statistics,
+                    max_cp_tests_per_entry=max_cp_tests_per_entry,
+                    max_ep_tests_per_entry=max_ep_tests_per_entry,
+                    all_entry_candidates=bay_context["all_entries"],
+                    search_entry_candidates=bay_context["early_entries"],
+                    enable_tail_fallback=False,
+                    mark_entry_attempt_as_tail=False,
+                    count_generated_candidates=True,
+                )
+                absorb_bay_search(bay_search, phase_label="EARLY")
+
+                if bay_search.timed_out:
+                    failed_block_id = block_id
+                    failure_reason = "TIME_LIMIT"
+                    timed_out = True
+                    break
+
+                if bay_search.assignment is not None:
+                    selected_assignment = bay_search.assignment
+                    selected_position_source = bay_search.position_source
+                    selected_entry_index = bay_search.selected_entry_index
+                    selected_entry_original_rank = bay_search.selected_entry_index
+                    selected_entry_candidates = len(bay_context["all_entries"])
+                    first_success_cp_rank = bay_search.first_success_cp_rank
+                    first_success_ep_rank = bay_search.first_success_ep_rank
+                    selected_phase = "EARLY"
+                    selected_bay_preference_rank = bay_context["preference_rank"]
+                    break
+
+            if not timed_out and selected_assignment is None:
+                entered_tail_phase = True
+                statistics["blocks_entering_tail_phase"] += 1
+                middle_entries_skipped = sum(int(item["middle_entries_skipped"]) for item in bay_contexts)
+                statistics["middle_entries_skipped"] += middle_entries_skipped
+                statistics["estimated_calls_avoided_by_middle_skip"] += middle_entries_skipped * middle_skip_call_cap
+
+                for bay_context in bay_contexts:
+                    if bay_context["tail_duplicate"]:
+                        statistics["duplicate_tail_entries_skipped"] += 1
+                        continue
+
+                    if _check_deadline(deadline):
+                        failed_block_id = block_id
+                        failure_reason = "TIME_LIMIT"
+                        timed_out = True
+                        break
+
+                    statistics["bays_tested"] += 1
+                    tested_bays += 1
+                    bay_search = _find_earliest_feasible_assignment_in_bay_detailed(
+                        prob_info,
+                        state,
+                        block_id,
+                        bay_context["bay_id"],
+                        deadline=deadline,
+                        statistics=statistics,
+                        max_cp_tests_per_entry=max_cp_tests_per_entry,
+                        max_ep_tests_per_entry=max_ep_tests_per_entry,
+                        all_entry_candidates=bay_context["all_entries"],
+                        search_entry_candidates=(bay_context["tail_entry_time"],),
+                        enable_tail_fallback=False,
+                        mark_entry_attempt_as_tail=True,
+                        count_generated_candidates=False,
+                    )
+                    absorb_bay_search(bay_search, phase_label="TAIL")
+
+                    if bay_search.timed_out:
+                        failed_block_id = block_id
+                        failure_reason = "TIME_LIMIT"
+                        timed_out = True
+                        break
+
+                    if bay_search.assignment is not None:
+                        selected_assignment = bay_search.assignment
+                        selected_position_source = bay_search.position_source
+                        selected_entry_index = bay_search.selected_entry_index
+                        selected_entry_original_rank = bay_search.selected_entry_index
+                        selected_entry_candidates = len(bay_context["all_entries"])
+                        first_success_cp_rank = bay_search.first_success_cp_rank
+                        first_success_ep_rank = bay_search.first_success_ep_rank
+                        tail_fallback_used = True
+                        regular_search_failed_before_tail = True
+                        selected_phase = "TAIL"
+                        selected_by_tail_jump = True
+                        selected_bay_preference_rank = bay_context["preference_rank"]
+                        break
+
+                if not timed_out and selected_assignment is None:
+                    statistics["blocks_failed_after_tail_phase"] += 1
 
         block_elapsed_seconds = time.perf_counter() - block_start
         block_failure_reason = None if selected_assignment is not None and not timed_out else ("TIME_LIMIT" if timed_out else "NO_FEASIBLE_ASSIGNMENT")
@@ -2003,11 +2297,25 @@ def construct_initial_solution(
                 entry_time=None if selected_assignment is None else selected_assignment.entry_time,
                 exit_time=None if selected_assignment is None else selected_assignment.exit_time,
                 selected_entry_index=selected_entry_index,
+                selected_entry_original_rank=selected_entry_original_rank,
                 selected_entry_candidates=selected_entry_candidates,
                 first_success_cp_rank=first_success_cp_rank,
                 first_success_ep_rank=first_success_ep_rank,
                 tardiness=tardiness,
                 position_source=selected_position_source,
+                early_entry_limit=early_entry_limit_used,
+                bays_early_tested=bays_early_tested,
+                early_entries_tested=early_entries_tested,
+                early_phase_calls=early_phase_calls,
+                entered_tail_phase=entered_tail_phase,
+                tail_bays_tested=tail_bays_tested,
+                tail_entries_tested=tail_entries_tested,
+                tail_phase_calls=tail_phase_calls,
+                selected_phase=selected_phase,
+                selected_by_tail_jump=selected_by_tail_jump,
+                selected_bay_preference_rank=selected_bay_preference_rank,
+                middle_entries_skipped=middle_entries_skipped,
+                tail_tardiness=(tardiness if selected_phase == "TAIL" else None),
                 tail_fallback_used=tail_fallback_used,
                 regular_search_failed_before_tail=regular_search_failed_before_tail,
                 tested_bays=tested_bays,
@@ -2063,6 +2371,10 @@ def construct_initial_solution(
             statistics["selected_cp_count"] += 1
         elif selected_position_source == "EP":
             statistics["selected_ep_count"] += 1
+        if selected_phase == "EARLY":
+            statistics["blocks_selected_in_early_phase"] += 1
+        elif selected_phase == "TAIL":
+            statistics["blocks_selected_by_tail_jump"] += 1
         if tail_fallback_used:
             statistics["blocks_selected_by_tail_fallback"] += 1
             statistics["tail_fallback_tardiness"] += tardiness
@@ -2090,12 +2402,26 @@ def construct_initial_solution(
             tested_position_candidates=tested_position_candidates,
             feasibility_calls=feasibility_calls,
             selected_entry_index=selected_entry_index,
+            selected_entry_original_rank=selected_entry_original_rank,
             first_success_cp_rank=first_success_cp_rank,
             first_success_ep_rank=first_success_ep_rank,
             cp_budget_hits=cp_budget_hits,
             ep_budget_hits=ep_budget_hits,
             cp_candidates_skipped=cp_candidates_skipped,
             ep_candidates_skipped=ep_candidates_skipped,
+            early_entry_limit=early_entry_limit_used,
+            bays_early_tested=bays_early_tested,
+            early_entries_tested=early_entries_tested,
+            early_phase_calls=early_phase_calls,
+            entered_tail_phase=entered_tail_phase,
+            tail_bays_tested=tail_bays_tested,
+            tail_entries_tested=tail_entries_tested,
+            tail_phase_calls=tail_phase_calls,
+            selected_phase=selected_phase,
+            selected_by_tail_jump=selected_by_tail_jump,
+            selected_bay_preference_rank=selected_bay_preference_rank,
+            middle_entries_skipped=middle_entries_skipped,
+            tail_tardiness=(tardiness if selected_phase == "TAIL" else None),
             tail_fallback_used=tail_fallback_used,
             regular_search_failed_before_tail=regular_search_failed_before_tail,
             feasibility_calls_saved_estimate=cp_candidates_skipped + ep_candidates_skipped,
@@ -2110,7 +2436,7 @@ def construct_initial_solution(
                 f"bay={selected_assignment.bay_id} orient={selected_assignment.orient_idx} "
                 f"pos=({selected_assignment.x},{selected_assignment.y}) "
                 f"interval=[{selected_assignment.entry_time},{selected_assignment.exit_time}) "
-                f"source={selected_position_source}{tardy_note}"
+                f"source={selected_position_source} phase={selected_phase}{tardy_note}"
             )
 
     objective_value = compute_objective_value(prob_info, state)
