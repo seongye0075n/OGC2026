@@ -75,6 +75,8 @@ class SolutionState:
         self.bay_workloads: dict[int, int | float] = {
             bay_id: 0 for bay_id in range(len(self.prob_info["bays"]))
         }
+        self._bay_assignments_cache: dict[int, tuple[Assignment, ...]] = {}
+        self._bay_event_cache: dict[int, tuple[tuple[Assignment, ...], tuple[int, ...], tuple[int, ...], int]] = {}
 
     def get_assignment(self, block_id):
         """Return the current assignment for block_id, or None if it is not assigned."""
@@ -85,6 +87,31 @@ class SolutionState:
         """Return an immutable snapshot of block_ids currently assigned to one bay."""
         self._validate_bay_id(bay_id)
         return frozenset(self.bay_blocks[bay_id])
+
+    def get_bay_assignments_snapshot(self, bay_id: int) -> tuple[Assignment, ...]:
+        """Return one deterministic cached assignment snapshot for a bay."""
+        self._validate_bay_id(bay_id)
+        cached = self._bay_assignments_cache.get(bay_id)
+        if cached is None:
+            cached = tuple(self.assignments[block_id] for block_id in sorted(self.bay_blocks[bay_id]))
+            self._bay_assignments_cache[bay_id] = cached
+        return cached
+
+    def get_bay_event_summary(
+        self,
+        bay_id: int,
+    ) -> tuple[tuple[Assignment, ...], tuple[int, ...], tuple[int, ...], int]:
+        """Return cached assignments, entry events, exit events, and latest exit for one bay."""
+        self._validate_bay_id(bay_id)
+        cached = self._bay_event_cache.get(bay_id)
+        if cached is None:
+            assignments = self.get_bay_assignments_snapshot(bay_id)
+            entry_events = tuple(assignment.entry_time for assignment in assignments)
+            exit_events = tuple(assignment.exit_time for assignment in assignments)
+            latest_exit = max(exit_events, default=0)
+            cached = (assignments, entry_events, exit_events, latest_exit)
+            self._bay_event_cache[bay_id] = cached
+        return cached
 
     def add_assignment(self, assignment):
         """
@@ -100,6 +127,7 @@ class SolutionState:
         self.assignments[assignment.block_id] = assignment
         self.bay_blocks[assignment.bay_id].add(assignment.block_id)
         self.bay_workloads[assignment.bay_id] += workload
+        self._invalidate_bay_cache(assignment.bay_id)
         return assignment
 
     def remove_assignment(self, block_id):
@@ -112,6 +140,7 @@ class SolutionState:
         workload = self._get_block_workload(block_id)
         self.bay_blocks[assignment.bay_id].remove(block_id)
         self.bay_workloads[assignment.bay_id] -= workload
+        self._invalidate_bay_cache(assignment.bay_id)
         return assignment
 
     def replace_assignment(self, block_id, new_assignment):
@@ -135,6 +164,10 @@ class SolutionState:
             self.bay_workloads[old_assignment.bay_id] -= workload
             self.bay_blocks[new_assignment.bay_id].add(block_id)
             self.bay_workloads[new_assignment.bay_id] += workload
+            self._invalidate_bay_cache(old_assignment.bay_id)
+            self._invalidate_bay_cache(new_assignment.bay_id)
+        else:
+            self._invalidate_bay_cache(old_assignment.bay_id)
 
         self.assignments[block_id] = new_assignment
         return old_assignment
@@ -161,12 +194,11 @@ class SolutionState:
             self._validate_block_id(exclude_block_id)
 
         overlaps: list[int] = []
-        for block_id in self.bay_blocks[bay_id]:
-            if exclude_block_id is not None and block_id == exclude_block_id:
+        for assignment in self.get_bay_assignments_snapshot(bay_id):
+            if exclude_block_id is not None and assignment.block_id == exclude_block_id:
                 continue
-            assignment = self.assignments[block_id]
             if entry_time < assignment.exit_time and assignment.entry_time < exit_time:
-                overlaps.append(block_id)
+                overlaps.append(assignment.block_id)
 
         return sorted(overlaps)
 
@@ -272,6 +304,11 @@ class SolutionState:
         """Validate the basic structure of one AssignmentChange."""
         if not isinstance(change, AssignmentChange):
             raise TypeError(f"change must be an AssignmentChange, got {type(change).__name__}.")
+
+    def _invalidate_bay_cache(self, bay_id: int) -> None:
+        """Drop cached deterministic bay snapshots after any bay mutation."""
+        self._bay_assignments_cache.pop(bay_id, None)
+        self._bay_event_cache.pop(bay_id, None)
 
     def _validate_assignment(self, assignment) -> None:
         """Validate basic Assignment field ranges and types."""
@@ -484,11 +521,8 @@ def _generate_reference_positions(
     x_candidates = {int(math.ceil(-min_x))}
     y_candidates = {int(math.ceil(-min_y))}
 
-    for existing_block_id in state.get_blocks_in_bay(bay_id):
-        if existing_block_id == block_id:
-            continue
-        existing_assignment = state.get_assignment(existing_block_id)
-        if existing_assignment is None:
+    for existing_assignment in state.get_bay_assignments_snapshot(bay_id):
+        if existing_assignment.block_id == block_id:
             continue
         _, _, existing_max_x, existing_max_y = _get_world_bbox(existing_assignment, bbox_cache, prob_info)
         x_candidates.add(int(math.ceil(existing_max_x - min_x)))
@@ -519,11 +553,8 @@ def _generate_entry_times(
         raise TypeError(f"release_time for block_id {block_id} must be an int.")
 
     candidate_times = {release_time}
-    for existing_block_id in state.get_blocks_in_bay(bay_id):
-        if existing_block_id == block_id:
-            continue
-        existing_assignment = state.get_assignment(existing_block_id)
-        if existing_assignment is None:
+    for existing_assignment in state.get_bay_assignments_snapshot(bay_id):
+        if existing_assignment.block_id == block_id:
             continue
         if existing_assignment.exit_time >= release_time:
             candidate_times.add(existing_assignment.exit_time)
@@ -910,6 +941,14 @@ class InitialConstructionResult:
 
 
 @dataclass(frozen=True, slots=True)
+class _EntryGeometryContext:
+    """Reusable same-entry geometry context shared by CP and EP generation."""
+
+    overlapping_assignments: tuple[Assignment, ...]
+    obstacle_bboxes: tuple[tuple[Assignment, tuple[float, float, float, float]], ...]
+
+
+@dataclass(frozen=True, slots=True)
 class _BaySearchResult:
     """Detailed search result for one block in one target bay."""
 
@@ -1082,8 +1121,11 @@ def _get_time_overlapping_assignments(
     exit_time: int,
 ) -> list[Assignment]:
     """Return time-overlapping assignments in one bay under the official strict rule."""
-    overlapping_ids = state.get_time_overlapping_blocks(bay_id, entry_time, exit_time)
-    return [state.get_assignment(block_id) for block_id in overlapping_ids]
+    overlapping_assignments: list[Assignment] = []
+    for assignment in state.get_bay_assignments_snapshot(bay_id):
+        if entry_time < assignment.exit_time and assignment.entry_time < exit_time:
+            overlapping_assignments.append(assignment)
+    return overlapping_assignments
 
 
 def _build_obstacle_bboxes(
@@ -1098,6 +1140,22 @@ def _build_obstacle_bboxes(
             continue
         obstacle_bboxes.append((assignment, _get_world_bbox(assignment, bbox_cache, prob_info)))
     return obstacle_bboxes
+
+
+def _build_entry_geometry_context(
+    prob_info: dict,
+    state: SolutionState,
+    bay_id: int,
+    entry_time: int,
+    exit_time: int,
+) -> _EntryGeometryContext:
+    """Build one reusable same-entry obstacle context for CP and EP generation."""
+    overlapping_assignments = tuple(_get_time_overlapping_assignments(state, bay_id, entry_time, exit_time))
+    obstacle_bboxes = tuple(_build_obstacle_bboxes(prob_info, list(overlapping_assignments)))
+    return _EntryGeometryContext(
+        overlapping_assignments=overlapping_assignments,
+        obstacle_bboxes=obstacle_bboxes,
+    )
 
 
 def _position_sort_key(
@@ -1297,18 +1355,15 @@ def generate_entry_time_candidates(
     block_data = _get_block_data(prob_info, block_id)
     release_time = _get_release_time(block_data, block_id)
     processing_time = _get_processing_time(block_data, block_id)
+    _, entry_events, exit_events, latest_exit_time = state.get_bay_event_summary(bay_id)
 
     event_times: set[int] = set()
-    latest_exit_time = release_time
-    for existing_block_id in state.get_blocks_in_bay(bay_id):
-        existing_assignment = state.get_assignment(existing_block_id)
-        if existing_assignment is None:
-            continue
-        latest_exit_time = max(latest_exit_time, existing_assignment.exit_time)
-        if existing_assignment.entry_time >= release_time:
-            event_times.add(existing_assignment.entry_time)
-        if existing_assignment.exit_time >= release_time:
-            event_times.add(existing_assignment.exit_time)
+    for event_time in entry_events:
+        if event_time >= release_time:
+            event_times.add(event_time)
+    for event_time in exit_events:
+        if event_time >= release_time:
+            event_times.add(event_time)
 
     candidate_times = {release_time}
     candidate_times.update(event_times)
@@ -1317,7 +1372,7 @@ def generate_entry_time_candidates(
         if shifted >= release_time:
             candidate_times.add(shifted)
 
-    tail_fallback_time = latest_exit_time
+    tail_fallback_time = max(release_time, latest_exit_time)
     candidate_times.add(tail_fallback_time)
     return tuple(sorted(candidate_times))
 
@@ -1338,13 +1393,15 @@ def generate_corner_points(
     orient_idx: int,
     entry_time: int,
     exit_time: int,
+    entry_context: _EntryGeometryContext | None = None,
 ) -> tuple[tuple[int, int], ...]:
     """Generate deterministic corner-point positions using only time-overlapping obstacles."""
     block_data = _get_block_data(prob_info, block_id)
     local_bbox = _compute_local_bbox(block_data, orient_idx, block_id)
     bay_width, bay_height = _get_bay_dimensions(prob_info, bay_id)
-    overlapping_assignments = _get_time_overlapping_assignments(state, bay_id, entry_time, exit_time)
-    obstacle_bboxes = _build_obstacle_bboxes(prob_info, overlapping_assignments)
+    if entry_context is None:
+        entry_context = _build_entry_geometry_context(prob_info, state, bay_id, entry_time, exit_time)
+    obstacle_bboxes = entry_context.obstacle_bboxes
 
     local_min_x, local_min_y, _, _ = local_bbox
     corner_points: set[tuple[int, int]] = {
@@ -1377,13 +1434,15 @@ def generate_extreme_points(
     entry_time: int,
     exit_time: int,
     corner_points,
+    entry_context: _EntryGeometryContext | None = None,
 ) -> tuple[tuple[int, int], ...]:
     """Generate projected AABB-based EP candidates after CP candidates fail."""
     block_data = _get_block_data(prob_info, block_id)
     local_bbox = _compute_local_bbox(block_data, orient_idx, block_id)
     bay_width, bay_height = _get_bay_dimensions(prob_info, bay_id)
-    overlapping_assignments = _get_time_overlapping_assignments(state, bay_id, entry_time, exit_time)
-    obstacle_bboxes = _build_obstacle_bboxes(prob_info, overlapping_assignments)
+    if entry_context is None:
+        entry_context = _build_entry_geometry_context(prob_info, state, bay_id, entry_time, exit_time)
+    obstacle_bboxes = entry_context.obstacle_bboxes
     seeds = _generate_projection_seeds(local_bbox, obstacle_bboxes, tuple(corner_points), bay_width, bay_height)
 
     corner_point_set = set(corner_points)
@@ -1548,6 +1607,7 @@ def _find_earliest_feasible_assignment_in_bay_detailed(
         statistics["entry_candidates_tested"] += 1
         exit_time = entry_time + processing_time
         original_entry_index = entry_rank_lookup[entry_time]
+        entry_context = _build_entry_geometry_context(prob_info, state, bay_id, entry_time, exit_time)
         cp_tested_count = 0
         ep_tested_count = 0
         cp_budget_hit = False
@@ -1594,6 +1654,7 @@ def _find_earliest_feasible_assignment_in_bay_detailed(
                 orient_idx,
                 entry_time,
                 exit_time,
+                entry_context=entry_context,
             )
             counts["corner_points_generated"] += len(corner_points)
             statistics["corner_points_generated"] += len(corner_points)
@@ -1705,6 +1766,7 @@ def _find_earliest_feasible_assignment_in_bay_detailed(
                 entry_time,
                 exit_time,
                 corner_points,
+                entry_context=entry_context,
             )
             counts["extreme_points_generated"] += len(extreme_points)
             statistics["extreme_points_generated"] += len(extreme_points)
