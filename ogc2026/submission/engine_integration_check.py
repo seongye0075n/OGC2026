@@ -31,6 +31,7 @@ try:
     from .initial_solution import (
         Assignment,
         AssignmentChange,
+        construct_complete_solution,
         construct_initial_solution,
         find_earliest_feasible_assignment_in_bay,
         generate_corner_points,
@@ -47,6 +48,7 @@ except ImportError:  # pragma: no cover - direct script execution
     from initial_solution import (
         Assignment,
         AssignmentChange,
+        construct_complete_solution,
         construct_initial_solution,
         find_earliest_feasible_assignment_in_bay,
         generate_corner_points,
@@ -1381,12 +1383,14 @@ def run_single_construction_check(
     early_entry_limit: int | None,
 ) -> dict[str, Any]:
     """Run one deterministic initial-construction check."""
-    construction_result = construct_initial_solution(
+    construction_result = construct_complete_solution(
         prob_info,
         timelimit=timelimit,
+        construction_time_ratio=1.0,
         max_cp_tests_per_entry=max_cp_per_entry,
         max_ep_tests_per_entry=max_ep_per_entry,
         early_entry_limit=early_entry_limit,
+        debug=verbose,
         verbose=verbose,
     )
     state_consistency = "PASS"
@@ -1453,27 +1457,21 @@ def print_construction_summary(
 
     print("Initial construction")
     print("=" * 50)
-    print("strategy:                       EDD + LPT")
-    print("bay policy:                     preference-first")
-    print("time policy:                    event-based earliest entry")
+    print("strategy:                       EDD + LPT coarse completion")
+    print("bay policy:                     Level 1 preference / Level 2 completion rank")
+    print("time policy:                    Level 1 early ENTRY / Level 2 early-tail-late")
     print("exit policy:                    entry + processing time")
-    print("space policy:                   CP -> projected EP")
+    print("space policy:                   Level 1 CP->EP / Level 2 corner-edge-first")
     print("tardiness allowed:              yes")
     print("")
     print("construction policy:")
     print("  block order:                  EDD + LPT")
-    print("  bay order:                    preference-first")
+    print("  bay order:                    Level 1 preference, Level 2 completion rank")
     print(f"  CP budget per ENTRY:          {format_budget_value(max_cp_per_entry)}")
     print(f"  EP budget per ENTRY:          {format_budget_value(max_ep_per_entry)}")
     print(f"  early ENTRY limit per bay:    {format_budget_value(early_entry_limit)}")
-    if early_entry_limit is None:
-        print("  phase 1:                      legacy full ENTRY search")
-        print("  phase 2:                      legacy explicit tail fallback")
-        print("  middle ENTRY search:          enabled")
-    else:
-        print("  phase 1:                      all bays early search")
-        print("  phase 2:                      all bays tail search")
-        print("  middle ENTRY search:          disabled")
+    print("  Level 1:                      limited quality search")
+    print("  Level 2:                      first-feasible completion search")
     print("  signature compression:        disabled")
     print("")
     print("space evaluation budget:")
@@ -1494,6 +1492,9 @@ def print_construction_summary(
     print("construction statistics:")
     print(f"  bays tested:                  {stats['bays_tested']}")
     print(f"  entry candidates tested:      {stats['entry_candidates_tested']}")
+    print(f"  blocks selected Level 1:      {stats.get('blocks_selected_in_level1', 0)}")
+    print(f"  blocks selected Level 2:      {stats.get('blocks_selected_in_level2', 0)}")
+    print(f"  blocks selected tail ENTRY:   {stats.get('blocks_selected_with_tail_entry', 0)}")
     print(f"  early-phase entries tested:   {stats['early_phase_entries_tested']}")
     print(f"  early-phase feasibility:      {stats['early_phase_feasibility_calls']}")
     print(f"  blocks selected EARLY:        {stats['blocks_selected_in_early_phase']}")
@@ -1525,6 +1526,9 @@ def print_construction_summary(
     print(f"  ENTRY with exhausted EP:      {stats['entries_ep_budget_exhausted']}")
     print(f"  tail fallback attempts:       {stats['tail_fallback_attempts']}")
     print(f"  tail fallback successes:      {stats['tail_fallback_successes']}")
+    print(f"  completion trigger no feas.:  {stats.get('completion_mode_trigger_no_feasible', 0)}")
+    print(f"  completion trigger budget:    {stats.get('completion_mode_trigger_block_budget', 0)}")
+    print(f"  completion trigger remain:    {stats.get('completion_mode_trigger_remaining_time', 0)}")
     print(f"  estimated saved calls:        {stats['estimated_saved_feasibility_calls']}")
     print(f"  maximum calls for one block:  {max_block_calls}")
     print(f"  top 10 runtime share:         {top10_runtime_share:.1%}")
