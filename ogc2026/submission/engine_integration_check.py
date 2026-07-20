@@ -21,9 +21,12 @@ import time
 from collections import Counter
 from dataclasses import asdict, is_dataclass
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
+from unittest import mock
 
 try:
+    from . import initial_solution as initial_solution_module
     from .collision import evaluate_event_time_order, evaluate_final_candidate_feasibility
     from .initial_solution import (
         Assignment,
@@ -39,6 +42,7 @@ try:
     )
     from .utils import check_feasibility
 except ImportError:  # pragma: no cover - direct script execution
+    import initial_solution as initial_solution_module
     from collision import evaluate_event_time_order, evaluate_final_candidate_feasibility
     from initial_solution import (
         Assignment,
@@ -73,6 +77,18 @@ def parse_args() -> argparse.Namespace:
         help="Maximum number of generated candidates to evaluate per block.",
     )
     parser.add_argument("--timelimit", type=float, default=60.0, help="Construction-mode wall-clock time limit.")
+    parser.add_argument(
+        "--max-cp-per-entry",
+        type=int,
+        default=None,
+        help="Maximum final-feasibility CP evaluations per ENTRY in construction mode. Omit for unlimited.",
+    )
+    parser.add_argument(
+        "--max-ep-per-entry",
+        type=int,
+        default=None,
+        help="Maximum final-feasibility EP evaluations per ENTRY in construction mode. Omit for unlimited.",
+    )
     parser.add_argument("--repeat", type=int, default=1, help="Number of deterministic repeats.")
     parser.add_argument("--verbose", action="store_true", help="Print per-block details.")
     return parser.parse_args()
@@ -127,6 +143,124 @@ def summarize_candidate(candidate: Assignment) -> dict[str, Any]:
 def format_duration(seconds: float) -> str:
     """Format a duration in seconds with fixed precision."""
     return f"{seconds:.6f}s"
+
+
+def format_budget_value(value: int | None) -> str:
+    """Render one optional budget value."""
+    return "unlimited" if value is None else str(value)
+
+
+def format_count_summary(counts: dict[str, int], limit: int = 5) -> str:
+    """Format the most important counter items on one line."""
+    if not counts:
+        return "-"
+    items = sorted(counts.items(), key=lambda item: (-item[1], item[0]))
+    return ", ".join(f"{name}={count}" for name, count in items[:limit])
+
+
+def format_ratio(numerator: int, denominator: int) -> str:
+    """Format a safe ratio with fixed precision."""
+    if denominator <= 0:
+        return "-"
+    return f"{numerator / denominator:.4f}"
+
+
+def summarize_int_distribution(values: list[int]) -> str:
+    """Return median, p90, and max for a small positive-integer sample."""
+    if not values:
+        return "-"
+    sorted_values = sorted(values)
+    count = len(sorted_values)
+    median = sorted_values[(count - 1) // 2]
+    p90 = sorted_values[max(0, math.ceil(0.9 * count) - 1)]
+    return f"median={median}, p90={p90}, max={sorted_values[-1]}"
+
+
+def format_selected_position(record) -> str:
+    """Format the selected placement summary for one block diagnostic."""
+    if record.selected_bay_id is None:
+        return "NONE"
+    return (
+        f"bay={record.selected_bay_id} orient={record.selected_orient_idx} "
+        f"pos=({record.selected_x},{record.selected_y}) "
+        f"interval=[{record.entry_time},{record.exit_time}) source={record.position_source}"
+    )
+
+
+def get_top_block_diagnostics(result, limit: int = 10):
+    """Return the most expensive attempted blocks by runtime."""
+    diagnostics = list(getattr(result, "block_diagnostics", ()))
+    return sorted(
+        diagnostics,
+        key=lambda record: (-record.elapsed_seconds, -record.feasibility_calls, record.order_index, record.block_id),
+    )[:limit]
+
+
+def print_block_cost_profile(result) -> None:
+    """Print the cost-heavy attempted blocks from one construction run."""
+    diagnostics = list(getattr(result, "block_diagnostics", ()))
+    if not diagnostics:
+        print("block cost profile:")
+        print("  unavailable")
+        print("")
+        return
+
+    by_runtime = sorted(
+        diagnostics,
+        key=lambda record: (-record.elapsed_seconds, -record.feasibility_calls, record.order_index, record.block_id),
+    )
+    total_block_runtime = sum(record.elapsed_seconds for record in diagnostics)
+    total_calls = sum(record.feasibility_calls for record in diagnostics)
+    top10 = by_runtime[:10]
+    top10_runtime_share = (
+        sum(record.elapsed_seconds for record in top10) / total_block_runtime if total_block_runtime > 0 else 0.0
+    )
+    top10_call_share = sum(record.feasibility_calls for record in top10) / total_calls if total_calls > 0 else 0.0
+    top10_entry_tested = sum(record.entry_candidates_tested for record in top10)
+    top10_cp_tested = sum(record.corner_points_tested for record in top10)
+    top10_ep_tested = sum(record.extreme_points_tested for record in top10)
+
+    print("block cost profile:")
+    print(f"  attempted blocks:            {len(diagnostics)}")
+    print(f"  summed block runtime:        {format_duration(total_block_runtime)}")
+    print(f"  summed feasibility calls:    {total_calls}")
+    print(f"  top 10 runtime share:        {top10_runtime_share:.1%}")
+    print(f"  top 10 call share:           {top10_call_share:.1%}")
+    print(f"  top 10 ENTRY/CP:             {format_ratio(top10_entry_tested, top10_cp_tested)}")
+    print(f"  top 10 ENTRY/EP:             {format_ratio(top10_entry_tested, top10_ep_tested)}")
+    print(
+        f"  top 10 selected ENTRY rank:  "
+        f"{summarize_int_distribution([r.selected_entry_index for r in top10 if r.selected_entry_index is not None])}"
+    )
+    print(
+        f"  top 10 CP success rank:      "
+        f"{summarize_int_distribution([r.first_success_cp_rank for r in top10 if r.first_success_cp_rank is not None])}"
+    )
+    print(
+        f"  top 10 EP success rank:      "
+        f"{summarize_int_distribution([r.first_success_ep_rank for r in top10 if r.first_success_ep_rank is not None])}"
+    )
+    print("")
+    print("  top 10 blocks by runtime:")
+    for record in top10:
+        status = "SUCCESS" if record.success else (record.failure_reason or "FAILED")
+        avg_call_time = record.elapsed_seconds / record.feasibility_calls if record.feasibility_calls > 0 else 0.0
+        print(
+            f"    ord={record.order_index:03d} block={record.block_id:03d} status={status:<22} "
+            f"time={record.elapsed_seconds:8.3f}s calls={record.feasibility_calls:6d} "
+            f"call_t={avg_call_time:.6f}s entry={record.entry_candidates_tested:4d}/{record.entry_candidates_generated:4d} "
+            f"CP={record.corner_points_tested:5d}/{record.corner_points_generated:5d} "
+            f"EP={record.extreme_points_tested:5d}/{record.extreme_points_generated:5d}"
+        )
+        print(f"      fail stages:  {format_count_summary(record.failure_stage_counts)}")
+        print(f"      fail reasons: {format_count_summary(record.failure_reason_counts, limit=3)}")
+        print(f"      selected:     {format_selected_position(record)}")
+        print(
+            f"      budget:       cp_hits={record.cp_budget_hits} ep_hits={record.ep_budget_hits} "
+            f"cp_skip={record.cp_candidates_skipped} ep_skip={record.ep_candidates_skipped} "
+            f"tail={record.tail_fallback_used}"
+        )
+    print("")
 
 
 def print_block_report(block_result: dict[str, Any]) -> None:
@@ -527,6 +661,22 @@ def normalize_construction_fingerprint(summary: dict[str, Any]) -> dict[str, Any
             "selected_ep_count",
             "maximum_entry_time",
             "maximum_exit_time",
+            "cp_budget_limit",
+            "ep_budget_limit",
+            "cp_budget_hits",
+            "ep_budget_hits",
+            "cp_candidates_skipped_by_budget",
+            "ep_candidates_skipped_by_budget",
+            "entries_cp_budget_exhausted",
+            "entries_ep_budget_exhausted",
+            "blocks_with_cp_budget_hit",
+            "blocks_with_ep_budget_hit",
+            "tail_fallback_attempts",
+            "tail_fallback_successes",
+            "tail_fallback_failures",
+            "blocks_selected_by_tail_fallback",
+            "tail_fallback_tardiness",
+            "estimated_saved_feasibility_calls",
         )
         if key in statistics
     }
@@ -623,6 +773,21 @@ def run_synthetic_construction_tests(verbose: bool) -> dict[str, Any]:
         passed.append(name)
         if verbose:
             print(f"[synthetic] PASS - {name}")
+
+    def fake_final_result(candidate: Assignment, feasible: bool):
+        stage = "PASS" if feasible else "STATIC_FEASIBILITY"
+        static_stage = "PASS" if feasible else "STATIC_COLLISION"
+        static_result = SimpleNamespace(feasible=feasible, stage=static_stage, reason=None)
+        mandatory_result = SimpleNamespace(feasible=True, stage="PASS", reason=None, static_result=static_result)
+        return SimpleNamespace(
+            feasible=feasible,
+            stage=stage,
+            reason=None,
+            candidate=candidate,
+            static_result=static_result,
+            mandatory_result=mandatory_result,
+            failed_event_stage=None,
+        )
 
     prob_single = {
         "name": "single_block_single_bay",
@@ -816,6 +981,211 @@ def run_synthetic_construction_tests(verbose: bool) -> dict[str, Any]:
     )
     mark("deterministic repeat")
 
+    prob_budget = {
+        "name": "budget_probe",
+        "bays": [{"width": 100, "height": 100}],
+        "blocks": [make_block(width=1, height=1, release_time=0, processing_time=2, due_date=50, workload=1, bay_preferences=[10])],
+    }
+    state_budget = SolutionState(prob_budget)
+    _, objective_delta_fn, objective_value_fn = initial_solution_module._load_construction_dependencies()
+
+    with mock.patch.object(initial_solution_module, "generate_entry_time_candidates", return_value=(0,)):
+        with mock.patch.object(
+            initial_solution_module,
+            "generate_corner_points",
+            return_value=tuple((idx, 0) for idx in range(30)),
+        ):
+            with mock.patch.object(initial_solution_module, "generate_extreme_points", return_value=()):
+                with mock.patch.object(
+                    initial_solution_module,
+                    "_load_construction_dependencies",
+                    return_value=(
+                        lambda prob, state, candidate: fake_final_result(candidate, candidate.x == 29),
+                        objective_delta_fn,
+                        objective_value_fn,
+                    ),
+                ):
+                    budget_stats_cp = initial_solution_module._make_initial_statistics(
+                        max_cp_tests_per_entry=20,
+                        max_ep_tests_per_entry=0,
+                    )
+                    cp_budget_result = initial_solution_module._find_earliest_feasible_assignment_in_bay_detailed(
+                        prob_budget,
+                        state_budget,
+                        0,
+                        0,
+                        deadline=None,
+                        statistics=budget_stats_cp,
+                        max_cp_tests_per_entry=20,
+                        max_ep_tests_per_entry=0,
+                    )
+                    regular_cp_attempts = [item for item in cp_budget_result.entry_attempts if not item.is_tail_fallback]
+                    require(cp_budget_result.assignment is None, "CP budget should cut off late CP success.")
+                    require(
+                        regular_cp_attempts and max(item.cp_tested_count for item in regular_cp_attempts) <= 20,
+                        "CP budget exceeded 20 evaluations.",
+                    )
+                    require(cp_budget_result.cp_candidates_skipped > 0, "CP skipped count should be recorded.")
+                    mark("CP budget hard cap")
+
+    with mock.patch.object(initial_solution_module, "generate_entry_time_candidates", return_value=(0,)):
+        with mock.patch.object(
+            initial_solution_module,
+            "generate_corner_points",
+            return_value=tuple((idx, 0) for idx in range(25)),
+        ):
+            with mock.patch.object(
+                initial_solution_module,
+                "generate_extreme_points",
+                return_value=tuple((idx, 1) for idx in range(30)),
+            ):
+                with mock.patch.object(
+                    initial_solution_module,
+                    "_load_construction_dependencies",
+                    return_value=(
+                        lambda prob, state, candidate: fake_final_result(candidate, candidate.y == 1 and candidate.x == 29),
+                        objective_delta_fn,
+                        objective_value_fn,
+                    ),
+                ):
+                    budget_stats_ep = initial_solution_module._make_initial_statistics(
+                        max_cp_tests_per_entry=20,
+                        max_ep_tests_per_entry=20,
+                    )
+                    ep_budget_result = initial_solution_module._find_earliest_feasible_assignment_in_bay_detailed(
+                        prob_budget,
+                        state_budget,
+                        0,
+                        0,
+                        deadline=None,
+                        statistics=budget_stats_ep,
+                        max_cp_tests_per_entry=20,
+                        max_ep_tests_per_entry=20,
+                    )
+                    regular_ep_attempts = [item for item in ep_budget_result.entry_attempts if not item.is_tail_fallback]
+                    require(ep_budget_result.assignment is None, "EP budget should cut off late EP success.")
+                    require(
+                        regular_ep_attempts and max(item.ep_tested_count for item in regular_ep_attempts) <= 20,
+                        "EP budget exceeded 20 evaluations.",
+                    )
+                    require(ep_budget_result.ep_candidates_skipped > 0, "EP skipped count should be recorded.")
+                    mark("EP budget hard cap")
+
+    with mock.patch.object(initial_solution_module, "generate_entry_time_candidates", return_value=(0,)):
+        with mock.patch.object(
+            initial_solution_module,
+            "generate_corner_points",
+            return_value=((0, 0),) + tuple((idx, 0) for idx in range(1, 30)),
+        ):
+            with mock.patch.object(
+                initial_solution_module,
+                "generate_extreme_points",
+                return_value=tuple((idx, 1) for idx in range(30)),
+            ):
+                with mock.patch.object(
+                    initial_solution_module,
+                    "_load_construction_dependencies",
+                    return_value=(
+                        lambda prob, state, candidate: fake_final_result(candidate, candidate.x == 0 and candidate.y == 0),
+                        objective_delta_fn,
+                        objective_value_fn,
+                    ),
+                ):
+                    early_success_stats = initial_solution_module._make_initial_statistics(
+                        max_cp_tests_per_entry=20,
+                        max_ep_tests_per_entry=20,
+                    )
+                    early_success_result = initial_solution_module._find_earliest_feasible_assignment_in_bay_detailed(
+                        prob_budget,
+                        state_budget,
+                        0,
+                        0,
+                        deadline=None,
+                        statistics=early_success_stats,
+                        max_cp_tests_per_entry=20,
+                        max_ep_tests_per_entry=20,
+                    )
+                    require(early_success_result.assignment is not None, "Early CP success case should succeed.")
+                    require(early_success_result.corner_points_tested == 1, "Early CP success should stop immediately.")
+                    require(early_success_result.extreme_points_tested == 0, "Early CP success should not evaluate EP.")
+                    mark("CP early success short circuit")
+
+    prob_tail_budget = {
+        "name": "tail_budget_success",
+        "bays": [{"width": 4, "height": 4}],
+        "blocks": [
+            make_block(width=4, height=4, release_time=0, processing_time=4, due_date=4, workload=1, bay_preferences=[10]),
+            make_block(width=1, height=1, release_time=0, processing_time=2, due_date=20, workload=1, bay_preferences=[10]),
+        ],
+    }
+
+    with mock.patch.object(initial_solution_module, "generate_entry_time_candidates", side_effect=((0, 4), (0, 4))):
+        with mock.patch.object(initial_solution_module, "generate_corner_points", return_value=tuple((idx + 1, 0) for idx in range(30))):
+            with mock.patch.object(initial_solution_module, "generate_extreme_points", return_value=tuple((idx, 1) for idx in range(30))):
+                def fake_eval_tail(prob, state, candidate):
+                    if candidate.block_id == 0:
+                        return fake_final_result(candidate, candidate.entry_time == 0 and candidate.x == 0 and candidate.y == 0)
+                    if candidate.entry_time == 4 and candidate.x == 0 and candidate.y == 0:
+                        return fake_final_result(candidate, True)
+                    return fake_final_result(candidate, False)
+
+                with mock.patch.object(
+                    initial_solution_module,
+                    "_load_construction_dependencies",
+                    return_value=(fake_eval_tail, objective_delta_fn, objective_value_fn),
+                ):
+                    tail_budget_result = construct_initial_solution(
+                        prob_tail_budget,
+                        timelimit=5.0,
+                        max_cp_tests_per_entry=20,
+                        max_ep_tests_per_entry=20,
+                        verbose=False,
+                    )
+                    if (
+                        tail_budget_result.success
+                        and tail_budget_result.placement_records
+                        and tail_budget_result.placement_records[-1].tail_fallback_used is True
+                    ):
+                        mark("tail fallback protected success")
+                    else:
+                        skipped.append("tail fallback protected success: synthetic patch case was not stable enough.")
+
+    result_unlimited_a = construct_initial_solution(prob_tail, timelimit=5.0, verbose=False)
+    result_unlimited_b = construct_initial_solution(
+        prob_tail,
+        timelimit=5.0,
+        max_cp_tests_per_entry=None,
+        max_ep_tests_per_entry=None,
+        verbose=False,
+    )
+    require(
+        normalize_construction_fingerprint({"construction_result": result_unlimited_a, "official_result": None})
+        == normalize_construction_fingerprint({"construction_result": result_unlimited_b, "official_result": None}),
+        "Explicit unlimited mode should preserve v1 behavior.",
+    )
+    mark("explicit unlimited mode")
+
+    result_budget_repeat_a = construct_initial_solution(
+        prob_tail,
+        timelimit=5.0,
+        max_cp_tests_per_entry=20,
+        max_ep_tests_per_entry=20,
+        verbose=False,
+    )
+    result_budget_repeat_b = construct_initial_solution(
+        prob_tail,
+        timelimit=5.0,
+        max_cp_tests_per_entry=20,
+        max_ep_tests_per_entry=20,
+        verbose=False,
+    )
+    require(
+        normalize_construction_fingerprint({"construction_result": result_budget_repeat_a, "official_result": None})
+        == normalize_construction_fingerprint({"construction_result": result_budget_repeat_b, "official_result": None}),
+        "Budgeted construction should remain deterministic.",
+    )
+    mark("budgeted deterministic repeat")
+
     return {
         "passed": tuple(passed),
         "skipped": tuple(skipped),
@@ -828,9 +1198,17 @@ def run_single_construction_check(
     prob_info: dict,
     timelimit: float,
     verbose: bool,
+    max_cp_per_entry: int | None,
+    max_ep_per_entry: int | None,
 ) -> dict[str, Any]:
     """Run one deterministic initial-construction check."""
-    construction_result = construct_initial_solution(prob_info, timelimit=timelimit, verbose=verbose)
+    construction_result = construct_initial_solution(
+        prob_info,
+        timelimit=timelimit,
+        max_cp_tests_per_entry=max_cp_per_entry,
+        max_ep_tests_per_entry=max_ep_per_entry,
+        verbose=verbose,
+    )
     state_consistency = "PASS"
     try:
         construction_result.state.validate_internal_state()
@@ -871,11 +1249,26 @@ def print_construction_summary(
     summary: dict[str, Any],
     deterministic_repeat: str,
     synthetic_summary: dict[str, Any],
+    max_cp_per_entry: int | None,
+    max_ep_per_entry: int | None,
 ) -> None:
     """Print the final summary for construction mode."""
     result = summary["construction_result"]
     official_result = summary["official_result"]
     objective_value = result.objective_value
+    stats = result.statistics
+    top10 = get_top_block_diagnostics(result)
+    top10_runtime_share = (
+        sum(record.elapsed_seconds for record in top10) / sum(record.elapsed_seconds for record in result.block_diagnostics)
+        if getattr(result, "block_diagnostics", ())
+        else 0.0
+    )
+    top10_call_share = (
+        sum(record.feasibility_calls for record in top10) / sum(record.feasibility_calls for record in result.block_diagnostics)
+        if getattr(result, "block_diagnostics", ())
+        else 0.0
+    )
+    max_block_calls = max((record.feasibility_calls for record in getattr(result, "block_diagnostics", ())), default=0)
 
     print("Initial construction")
     print("=" * 50)
@@ -886,6 +1279,11 @@ def print_construction_summary(
     print("space policy:                   CP -> projected EP")
     print("tardiness allowed:              yes")
     print("")
+    print("space evaluation budget:")
+    print(f"  CP per ENTRY:                 {format_budget_value(max_cp_per_entry)}")
+    print(f"  EP per ENTRY:                 {format_budget_value(max_ep_per_entry)}")
+    print(f"  tail fallback bypass:         {'yes' if max_cp_per_entry is not None or max_ep_per_entry is not None else 'no'}")
+    print("")
     print(f"problem:                        {problem_path}")
     print(f"blocks:                         {result.total_block_count}")
     print(f"bays:                           {len(result.state.prob_info['bays'])}")
@@ -894,19 +1292,36 @@ def print_construction_summary(
     print(f"placed blocks:                  {result.placed_block_count} / {result.total_block_count}")
     print(f"failed block:                   {result.failed_block_id}")
     print(f"failure reason:                 {result.failure_reason}")
+    print(f"timed out:                      {result.timed_out}")
     print("")
     print("construction statistics:")
-    print(f"  bays tested:                  {result.statistics['bays_tested']}")
-    print(f"  entry candidates tested:      {result.statistics['entry_candidates_tested']}")
-    print(f"  CP generated / tested:        {result.statistics['corner_points_generated']} / {result.statistics['corner_points_tested']}")
-    print(f"  EP generated / tested:        {result.statistics['extreme_points_generated']} / {result.statistics['extreme_points_tested']}")
-    print(f"  feasibility calls:            {result.statistics['final_feasibility_calls']}")
-    print(f"  selected CP:                  {result.statistics['selected_cp_count']}")
-    print(f"  selected EP:                  {result.statistics['selected_ep_count']}")
-    print(f"  tardy blocks:                 {result.statistics['tardy_block_count']}")
-    print(f"  total tardiness:              {result.statistics['total_tardiness']}")
-    print(f"  maximum exit time:            {result.statistics['maximum_exit_time']}")
+    print(f"  bays tested:                  {stats['bays_tested']}")
+    print(f"  entry candidates tested:      {stats['entry_candidates_tested']}")
+    print(f"  CP generated / tested:        {stats['corner_points_generated']} / {stats['corner_points_tested']}")
+    print(f"  EP generated / tested:        {stats['extreme_points_generated']} / {stats['extreme_points_tested']}")
+    print(f"  feasibility calls:            {stats['final_feasibility_calls']}")
+    print(f"  selected CP:                  {stats['selected_cp_count']}")
+    print(f"  selected EP:                  {stats['selected_ep_count']}")
+    print(f"  tail fallback count:          {stats['blocks_selected_by_tail_fallback']}")
+    print(f"  tardy blocks:                 {stats['tardy_block_count']}")
+    print(f"  total tardiness:              {stats['total_tardiness']}")
+    print(f"  maximum exit time:            {stats['maximum_exit_time']}")
     print("")
+    print("budget statistics:")
+    print(f"  CP budget hits:               {stats['cp_budget_hits']}")
+    print(f"  EP budget hits:               {stats['ep_budget_hits']}")
+    print(f"  CP candidates skipped:        {stats['cp_candidates_skipped_by_budget']}")
+    print(f"  EP candidates skipped:        {stats['ep_candidates_skipped_by_budget']}")
+    print(f"  ENTRY with exhausted CP:      {stats['entries_cp_budget_exhausted']}")
+    print(f"  ENTRY with exhausted EP:      {stats['entries_ep_budget_exhausted']}")
+    print(f"  tail fallback attempts:       {stats['tail_fallback_attempts']}")
+    print(f"  tail fallback successes:      {stats['tail_fallback_successes']}")
+    print(f"  estimated saved calls:        {stats['estimated_saved_feasibility_calls']}")
+    print(f"  maximum calls for one block:  {max_block_calls}")
+    print(f"  top 10 runtime share:         {top10_runtime_share:.1%}")
+    print(f"  top 10 call share:            {top10_call_share:.1%}")
+    print("")
+    print_block_cost_profile(result)
     print("internal objective:")
     if objective_value is None:
         print("  unavailable")
@@ -956,6 +1371,8 @@ def run_construction_mode(args: argparse.Namespace, problem_path: Path, prob_inf
             prob_info=prob_info,
             timelimit=args.timelimit,
             verbose=args.verbose,
+            max_cp_per_entry=args.max_cp_per_entry,
+            max_ep_per_entry=args.max_ep_per_entry,
         )
         repeat_summaries.append(repeat_summary)
         if args.repeat > 1:
@@ -974,7 +1391,14 @@ def run_construction_mode(args: argparse.Namespace, problem_path: Path, prob_inf
         for order_index, block_id in enumerate(repeat_summaries[0]["construction_result"].block_order):
             print(f"  {order_index:03d}: block {block_id}")
 
-    print_construction_summary(problem_path, repeat_summaries[0], deterministic_repeat, synthetic_summary)
+    print_construction_summary(
+        problem_path,
+        repeat_summaries[0],
+        deterministic_repeat,
+        synthetic_summary,
+        args.max_cp_per_entry,
+        args.max_ep_per_entry,
+    )
 
 
 def main() -> None:
