@@ -57,6 +57,16 @@ class EventTimeOrderResult:
 
 
 @dataclass(frozen=True, slots=True)
+class _EventOrderContext:
+    """Reusable per-candidate event-order context shared across event times."""
+
+    bay_id: int
+    local_assignments: dict[int, Assignment]
+    bay: Bay
+    block_cache: dict[int, Block]
+
+
+@dataclass(frozen=True, slots=True)
 class FinalCandidateFeasibilityResult:
     """Final candidate-feasibility result across all relevant event times."""
 
@@ -407,14 +417,24 @@ def _get_candidate_relevant_event_times(
     The current assignment of candidate.block_id is excluded so a re-placement
     is evaluated against the new candidate assignment only.
     """
-    event_times = {candidate.entry_time, candidate.exit_time}
-    for block_id in state.get_blocks_in_bay(candidate.bay_id):
-        if block_id == candidate.block_id:
-            continue
-        assignment = state.get_assignment(block_id)
-        if assignment is None:
-            raise ValueError(f"State is missing assignment data for block_id {block_id}")
+    assignments, _, _, _ = state.get_bay_event_summary(candidate.bay_id)
+    return _collect_candidate_relevant_event_times(assignments, candidate)
 
+
+def _collect_candidate_relevant_event_times(
+    assignments: tuple[Assignment, ...] | list[Assignment] | dict[int, Assignment],
+    candidate: Assignment,
+) -> tuple[int, ...]:
+    """Collect relevant event times from an existing bay assignment snapshot."""
+    if isinstance(assignments, dict):
+        assignment_iter = assignments.values()
+    else:
+        assignment_iter = assignments
+
+    event_times = {candidate.entry_time, candidate.exit_time}
+    for assignment in assignment_iter:
+        if assignment.block_id == candidate.block_id:
+            continue
         if candidate.entry_time <= assignment.entry_time <= candidate.exit_time:
             event_times.add(assignment.entry_time)
         if candidate.entry_time <= assignment.exit_time <= candidate.exit_time:
@@ -481,6 +501,22 @@ def _build_block_cache(
         block_id: _create_block_from_assignment(prob_info, assignment)
         for block_id, assignment in assignments_by_id.items()
     }
+
+
+def _build_event_order_context(
+    prob_info: dict,
+    state: SolutionState,
+    bay_id: int,
+    candidate: Assignment | None = None,
+) -> _EventOrderContext:
+    """Build one reusable event-order context for a candidate in one bay."""
+    local_assignments = _build_local_bay_assignments(state, bay_id, candidate=candidate)
+    return _EventOrderContext(
+        bay_id=bay_id,
+        local_assignments=local_assignments,
+        bay=create_bay(prob_info["bays"][bay_id], bay_id=bay_id),
+        block_cache=_build_block_cache(prob_info, local_assignments),
+    )
 
 
 def _find_exit_order(
@@ -586,6 +622,8 @@ def evaluate_event_time_order(
     bay_id: int,
     event_time: int,
     candidate: Assignment | None = None,
+    *,
+    event_context: _EventOrderContext | None = None,
 ) -> EventTimeOrderResult:
     """
     Find one feasible EXIT-then-ENTRY execution order at one bay and one time.
@@ -621,13 +659,18 @@ def evaluate_event_time_order(
             reason=str(exc),
         )
 
-    local_assignments = _build_local_bay_assignments(state, bay_id, candidate=candidate)
+    if event_context is None:
+        event_context = _build_event_order_context(prob_info, state, bay_id, candidate=candidate)
+    elif event_context.bay_id != bay_id:
+        raise ValueError(f"event_context bay_id {event_context.bay_id} does not match requested bay_id {bay_id}")
+
+    local_assignments = event_context.local_assignments
     continuing_block_ids, exit_block_ids, entry_block_ids = _classify_assignments_at_time(
         local_assignments,
         event_time,
     )
-    bay = create_bay(prob_info["bays"][bay_id], bay_id=bay_id)
-    block_cache = _build_block_cache(prob_info, local_assignments)
+    bay = event_context.bay
+    block_cache = event_context.block_cache
 
     exit_order, failed_exit_block_ids = _find_exit_order(
         bay=bay,
@@ -870,7 +913,8 @@ def evaluate_final_candidate_feasibility(
             mandatory_result=mandatory_result,
         )
 
-    relevant_event_times = _get_candidate_relevant_event_times(state, candidate)
+    event_context = _build_event_order_context(prob_info, state, candidate.bay_id, candidate=candidate)
+    relevant_event_times = _collect_candidate_relevant_event_times(event_context.local_assignments, candidate)
     checked_event_times: list[int] = []
     event_results: list[EventTimeOrderResult] = []
 
@@ -882,6 +926,7 @@ def evaluate_final_candidate_feasibility(
             bay_id=candidate.bay_id,
             event_time=event_time,
             candidate=candidate,
+            event_context=event_context,
         )
         _diag_add("event_time_order_seconds", time.perf_counter() - event_start)
         checked_event_times.append(event_time)
