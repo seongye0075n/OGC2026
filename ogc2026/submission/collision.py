@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import time
 
 try:
     from .initial_solution import Assignment, SolutionState
@@ -72,6 +73,23 @@ class FinalCandidateFeasibilityResult:
     failed_event_stage: str | None
 
 
+_ACTIVE_FEASIBILITY_DIAGNOSTICS: dict[str, float | int] | None = None
+_LOCAL_BBOX_CACHE: dict[tuple[int, int, int], tuple[float, float, float, float]] = {}
+
+
+def set_feasibility_diagnostics(diagnostics: dict[str, float | int] | None) -> None:
+    """Register one mutable diagnostics dictionary for feasibility timing."""
+    global _ACTIVE_FEASIBILITY_DIAGNOSTICS
+    _ACTIVE_FEASIBILITY_DIAGNOSTICS = diagnostics
+
+
+def _diag_add(name: str, value: float | int) -> None:
+    """Accumulate one diagnostic value when profiling is active."""
+    if _ACTIVE_FEASIBILITY_DIAGNOSTICS is None:
+        return
+    _ACTIVE_FEASIBILITY_DIAGNOSTICS[name] = _ACTIVE_FEASIBILITY_DIAGNOSTICS.get(name, 0) + value
+
+
 def _result(
     feasible: bool,
     stage: str,
@@ -92,6 +110,52 @@ def _result(
 def _is_plain_int(value) -> bool:
     """Return True only for plain int values, excluding bool."""
     return type(value) is int
+
+
+def _bb_overlap(
+    bbox_a: tuple[float, float, float, float],
+    bbox_b: tuple[float, float, float, float],
+) -> bool:
+    """Return True when two axis-aligned bounding boxes overlap in their interior."""
+    return (
+        bbox_a[0] < bbox_b[2]
+        and bbox_b[0] < bbox_a[2]
+        and bbox_a[1] < bbox_b[3]
+        and bbox_b[1] < bbox_a[3]
+    )
+
+
+def _get_local_bbox(prob_info: dict, block_id: int, orient_idx: int) -> tuple[float, float, float, float]:
+    """Return the cached local bbox of one block orientation using all layer vertices."""
+    cache_key = (id(prob_info), block_id, orient_idx)
+    cached = _LOCAL_BBOX_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
+
+    shape = prob_info["blocks"][block_id]["shape"]
+    if not 0 <= orient_idx < len(shape):
+        raise ValueError(f"orient_idx {orient_idx} is out of range for block_id {block_id}")
+
+    verts = [vert for layer in shape[orient_idx]["layers"] for vert in layer]
+    if not verts:
+        raise ValueError(f"block_id {block_id}, orient_idx {orient_idx} has no vertices")
+
+    xs = [float(vert[0]) for vert in verts]
+    ys = [float(vert[1]) for vert in verts]
+    bbox = (min(xs), min(ys), max(xs), max(ys))
+    _LOCAL_BBOX_CACHE[cache_key] = bbox
+    return bbox
+
+
+def _get_world_bbox(prob_info: dict, assignment: Assignment) -> tuple[float, float, float, float]:
+    """Translate one cached local bbox into bay coordinates for the assignment."""
+    min_x, min_y, max_x, max_y = _get_local_bbox(prob_info, assignment.block_id, assignment.orient_idx)
+    return (
+        assignment.x + min_x,
+        assignment.y + min_y,
+        assignment.x + max_x,
+        assignment.y + max_y,
+    )
 
 
 def _final_result(
@@ -659,25 +723,25 @@ def evaluate_static_candidate_feasibility(
     if not overlapping_block_ids:
         return _result(True, "PASS", overlapping_block_ids=())
 
-    collision_block_ids: list[int] = []
+    candidate_bbox = candidate_block.bounding_rect()
     for existing_block_id in overlapping_block_ids:
         existing_assignment = state.get_assignment(existing_block_id)
         if existing_assignment is None:
             raise ValueError(f"State is missing assignment data for overlapping block_id {existing_block_id}")
 
+        if not _bb_overlap(candidate_bbox, _get_world_bbox(prob_info, existing_assignment)):
+            continue
+
         existing_block = _create_block_from_assignment(prob_info, existing_assignment)
         collisions = check_collisions(bay, [existing_block, candidate_block])
         if collisions:
-            collision_block_ids.append(existing_block_id)
-
-    if collision_block_ids:
-        return _result(
-            False,
-            "STATIC_COLLISION",
-            "candidate statically collides with overlapping block(s)",
-            overlapping_block_ids=overlapping_block_ids,
-            collision_block_ids=tuple(collision_block_ids),
-        )
+            return _result(
+                False,
+                "STATIC_COLLISION",
+                "candidate statically collides with overlapping block(s)",
+                overlapping_block_ids=overlapping_block_ids,
+                collision_block_ids=(existing_block_id,),
+            )
 
     return _result(True, "PASS", overlapping_block_ids=overlapping_block_ids)
 
@@ -694,7 +758,9 @@ def evaluate_mandatory_crane_feasibility(
     using only blocks that satisfy strict presence at the candidate entry/exit
     times regardless of same-time operation ordering.
     """
+    static_start = time.perf_counter()
     static_result = evaluate_static_candidate_feasibility(prob_info, state, candidate)
+    _diag_add("static_collision_seconds", time.perf_counter() - static_start)
     if not static_result.feasible:
         return _mandatory_result(
             feasible=False,
@@ -703,6 +769,7 @@ def evaluate_mandatory_crane_feasibility(
             static_result=static_result,
         )
 
+    mandatory_start = time.perf_counter()
     bay = create_bay(prob_info["bays"][candidate.bay_id], bay_id=candidate.bay_id)
     candidate_block = _create_block_from_assignment(prob_info, candidate)
 
@@ -719,7 +786,7 @@ def evaluate_mandatory_crane_feasibility(
         ignored_block_id=candidate.block_id,
     )
     if entry_obstruction_block_ids:
-        return _mandatory_result(
+        result = _mandatory_result(
             feasible=False,
             stage="ENTRY_OBSTRUCTION",
             reason="candidate entry is obstructed by definitely present block(s)",
@@ -727,6 +794,8 @@ def evaluate_mandatory_crane_feasibility(
             entry_present_block_ids=entry_present_block_ids,
             entry_obstruction_block_ids=entry_obstruction_block_ids,
         )
+        _diag_add("mandatory_crane_seconds", time.perf_counter() - mandatory_start)
+        return result
 
     exit_present_block_ids = _get_definitely_present_block_ids(
         state=state,
@@ -741,7 +810,7 @@ def evaluate_mandatory_crane_feasibility(
         ignored_block_id=candidate.block_id,
     )
     if exit_obstruction_block_ids:
-        return _mandatory_result(
+        result = _mandatory_result(
             feasible=False,
             stage="EXIT_OBSTRUCTION",
             reason="candidate exit is obstructed by definitely present block(s)",
@@ -750,14 +819,18 @@ def evaluate_mandatory_crane_feasibility(
             exit_present_block_ids=exit_present_block_ids,
             exit_obstruction_block_ids=exit_obstruction_block_ids,
         )
+        _diag_add("mandatory_crane_seconds", time.perf_counter() - mandatory_start)
+        return result
 
-    return _mandatory_result(
+    result = _mandatory_result(
         feasible=True,
         stage="PASS",
         static_result=static_result,
         entry_present_block_ids=entry_present_block_ids,
         exit_present_block_ids=exit_present_block_ids,
     )
+    _diag_add("mandatory_crane_seconds", time.perf_counter() - mandatory_start)
+    return result
 
 
 def evaluate_final_candidate_feasibility(
@@ -802,6 +875,7 @@ def evaluate_final_candidate_feasibility(
     event_results: list[EventTimeOrderResult] = []
 
     for event_time in relevant_event_times:
+        event_start = time.perf_counter()
         event_result = evaluate_event_time_order(
             prob_info=prob_info,
             state=state,
@@ -809,6 +883,7 @@ def evaluate_final_candidate_feasibility(
             event_time=event_time,
             candidate=candidate,
         )
+        _diag_add("event_time_order_seconds", time.perf_counter() - event_start)
         checked_event_times.append(event_time)
         event_results.append(event_result)
 
