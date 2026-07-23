@@ -837,6 +837,10 @@ class PlacementRecord:
     elapsed_seconds: float = 0.0
     selected_level: str = "NONE"
     selection_reason: str | None = None
+    level2_first_entry_before_sort: int | None = None
+    level2_first_entry_after_sort: int | None = None
+    level2_selected_entry_overlap_count: int | None = None
+    level2_entry_sort_seconds: float = 0.0
 
 
 @dataclass(frozen=True, slots=True)
@@ -923,6 +927,10 @@ class BlockDiagnosticRecord:
     elapsed_seconds: float
     selected_level: str = "NONE"
     selection_reason: str | None = None
+    level2_first_entry_before_sort: int | None = None
+    level2_first_entry_after_sort: int | None = None
+    level2_selected_entry_overlap_count: int | None = None
+    level2_entry_sort_seconds: float = 0.0
 
 
 @dataclass(frozen=True, slots=True)
@@ -1020,6 +1028,21 @@ class _PlacementSearchResult:
     failure_stage_counts: dict[str, int]
     failure_reason_counts: dict[str, int]
     entry_attempts: tuple[EntryAttemptRecord, ...]
+    selected_entry_original_rank: int | None = None
+    level2_first_entry_before_sort: int | None = None
+    level2_first_entry_after_sort: int | None = None
+    level2_selected_entry_overlap_count: int | None = None
+    level2_entry_sort_seconds: float = 0.0
+
+
+@dataclass(frozen=True, slots=True)
+class _CompletionEntryOrdering:
+    """Level 2 entry ordering metadata for one bay."""
+
+    ordered_entries: tuple[int, ...]
+    original_entries: tuple[int, ...]
+    overlap_counts: tuple[tuple[int, int], ...]
+    overlap_sort_seconds: float
 
 
 def _load_construction_dependencies():
@@ -1098,6 +1121,8 @@ def _make_initial_statistics(
         "completion_mode_trigger_no_feasible": 0,
         "completion_mode_trigger_block_budget": 0,
         "completion_mode_trigger_remaining_time": 0,
+        "level2_entry_candidates_total": 0,
+        "level2_entry_sort_seconds": 0.0,
     }
 
 
@@ -1170,6 +1195,19 @@ def _get_time_overlapping_assignments(
         if entry_time < assignment.exit_time and assignment.entry_time < exit_time:
             overlapping_assignments.append(assignment)
     return overlapping_assignments
+
+
+def _count_time_overlaps_in_snapshot(
+    assignments: tuple[Assignment, ...],
+    entry_time: int,
+    exit_time: int,
+) -> int:
+    """Count time-overlapping assignments under the same strict interval rule."""
+    overlap_count = 0
+    for assignment in assignments:
+        if _strict_interval_overlap(entry_time, exit_time, assignment.entry_time, assignment.exit_time):
+            overlap_count += 1
+    return overlap_count
 
 
 def _build_obstacle_bboxes(
@@ -2668,8 +2706,9 @@ def generate_completion_entry_times(
     *,
     early_count: int = 2,
     late_count: int = 2,
-) -> tuple[int, ...]:
-    """Generate coarse completion ENTRY candidates: early, tail, and late."""
+    prefer_lower_overlap: bool = False,
+) -> _CompletionEntryOrdering:
+    """Generate Level 2 ENTRY candidates and optional overlap-aware ordering metadata."""
     block_data = _get_block_data(prob_info, block_id)
     release_time = _get_release_time(block_data, block_id)
     processing_time = _get_processing_time(block_data, block_id)
@@ -2690,7 +2729,40 @@ def generate_completion_entry_times(
     push(tail_entry)
     for offset in range(1, max(1, late_count) + 1):
         push(tail_entry + offset)
-    return tuple(ordered_candidates)
+
+    original_entries = tuple(ordered_candidates)
+    overlap_sort_start = time.perf_counter()
+    bay_assignments = state.get_bay_assignments_snapshot(bay_id)
+    overlap_counts = tuple(
+        (
+            entry_time,
+            _count_time_overlaps_in_snapshot(
+                bay_assignments,
+                entry_time,
+                entry_time + processing_time,
+            ),
+        )
+        for entry_time in original_entries
+    )
+    overlap_sort_seconds = time.perf_counter() - overlap_sort_start
+
+    if prefer_lower_overlap:
+        ordered_entries = tuple(
+            entry_time
+            for entry_time, _ in sorted(
+                overlap_counts,
+                key=lambda item: (item[1], item[0]),
+            )
+        )
+    else:
+        ordered_entries = original_entries
+
+    return _CompletionEntryOrdering(
+        ordered_entries=ordered_entries,
+        original_entries=original_entries,
+        overlap_counts=overlap_counts,
+        overlap_sort_seconds=overlap_sort_seconds,
+    )
 
 
 def generate_completion_positions(
@@ -3028,6 +3100,9 @@ def try_completion_placement(
     failure_stage_counts: Counter[str] = Counter()
     failure_reason_counts: Counter[str] = Counter()
     selection_reason = "NO_FEASIBLE_CANDIDATE"
+    level2_first_entry_before_sort: int | None = None
+    level2_first_entry_after_sort: int | None = None
+    level2_entry_sort_seconds_total = 0.0
 
     for bay_context in rank_bays_for_completion(prob_info, state, block_id, bay_ids):
         if _check_deadline(deadline):
@@ -3060,14 +3135,42 @@ def try_completion_placement(
                 failure_stage_counts=_finalize_counter(failure_stage_counts),
                 failure_reason_counts=_finalize_counter(failure_reason_counts),
                 entry_attempts=(),
+                level2_first_entry_before_sort=level2_first_entry_before_sort,
+                level2_first_entry_after_sort=level2_first_entry_after_sort,
+                level2_entry_sort_seconds=level2_entry_sort_seconds_total,
             )
 
         bay_id = bay_context["bay_id"]
         tested_bays += 1
         statistics["bays_tested"] += 1
-        entry_times = generate_completion_entry_times(prob_info, state, block_id, bay_id)
+        entry_ordering = generate_completion_entry_times(
+            prob_info,
+            state,
+            block_id,
+            bay_id,
+            prefer_lower_overlap=True,
+        )
+        entry_times = entry_ordering.ordered_entries
+        entry_original_rank_lookup = {
+            entry_time: index
+            for index, entry_time in enumerate(entry_ordering.original_entries, start=1)
+        }
+        entry_overlap_count_lookup = dict(entry_ordering.overlap_counts)
+        level2_first_entry_before_sort = (
+            entry_ordering.original_entries[0]
+            if entry_ordering.original_entries
+            else None
+        )
+        level2_first_entry_after_sort = (
+            entry_ordering.ordered_entries[0]
+            if entry_ordering.ordered_entries
+            else None
+        )
+        level2_entry_sort_seconds_total += entry_ordering.overlap_sort_seconds
+        statistics["level2_entry_candidates_total"] += len(entry_ordering.original_entries)
+        statistics["level2_entry_sort_seconds"] += entry_ordering.overlap_sort_seconds
         tail_entry_time = bay_context["tail_entry_time"]
-        entry_candidates_generated += len(entry_times)
+        entry_candidates_generated += len(entry_ordering.original_entries)
 
         for entry_index, entry_time in enumerate(entry_times, start=1):
             if _check_deadline(deadline):
@@ -3100,6 +3203,9 @@ def try_completion_placement(
                     failure_stage_counts=_finalize_counter(failure_stage_counts),
                     failure_reason_counts=_finalize_counter(failure_reason_counts),
                     entry_attempts=(),
+                    level2_first_entry_before_sort=level2_first_entry_before_sort,
+                    level2_first_entry_after_sort=level2_first_entry_after_sort,
+                    level2_entry_sort_seconds=level2_entry_sort_seconds_total,
                 )
 
             entry_candidates_tested += 1
@@ -3160,6 +3266,9 @@ def try_completion_placement(
                             failure_stage_counts=_finalize_counter(failure_stage_counts),
                             failure_reason_counts=_finalize_counter(failure_reason_counts),
                             entry_attempts=(),
+                            level2_first_entry_before_sort=level2_first_entry_before_sort,
+                            level2_first_entry_after_sort=level2_first_entry_after_sort,
+                            level2_entry_sort_seconds=level2_entry_sort_seconds_total,
                         )
 
                     tested_position_candidates += 1
@@ -3206,7 +3315,7 @@ def try_completion_placement(
                             selection_reason=selection_reason,
                             objective_delta=objective_delta,
                             selected_entry_index=entry_index,
-                            selected_entry_candidates=len(entry_times),
+                            selected_entry_candidates=len(entry_ordering.original_entries),
                             first_success_cp_rank=(1 if position_source == "CP" else None),
                             first_success_ep_rank=(1 if position_source == "EP" else None),
                             used_tail_entry=used_tail_entry,
@@ -3228,6 +3337,11 @@ def try_completion_placement(
                             failure_stage_counts=_finalize_counter(failure_stage_counts),
                             failure_reason_counts=_finalize_counter(failure_reason_counts),
                             entry_attempts=(),
+                            selected_entry_original_rank=entry_original_rank_lookup.get(entry_time),
+                            level2_first_entry_before_sort=level2_first_entry_before_sort,
+                            level2_first_entry_after_sort=level2_first_entry_after_sort,
+                            level2_selected_entry_overlap_count=entry_overlap_count_lookup.get(entry_time),
+                            level2_entry_sort_seconds=level2_entry_sort_seconds_total,
                         )
 
                     statistics["feasibility_failures"] += 1
@@ -3267,6 +3381,9 @@ def try_completion_placement(
         failure_stage_counts=_finalize_counter(failure_stage_counts),
         failure_reason_counts=_finalize_counter(failure_reason_counts),
         entry_attempts=(),
+        level2_first_entry_before_sort=level2_first_entry_before_sort,
+        level2_first_entry_after_sort=level2_first_entry_after_sort,
+        level2_entry_sort_seconds=level2_entry_sort_seconds_total,
     )
 
 
@@ -3404,7 +3521,11 @@ def construct_complete_solution(
                     entry_time=None,
                     exit_time=None,
                     selected_entry_index=selected_result.selected_entry_index,
-                    selected_entry_original_rank=selected_result.selected_entry_index,
+                    selected_entry_original_rank=(
+                        selected_result.selected_entry_original_rank
+                        if selected_result.selected_entry_original_rank is not None
+                        else selected_result.selected_entry_index
+                    ),
                     selected_entry_candidates=selected_result.selected_entry_candidates,
                     first_success_cp_rank=selected_result.first_success_cp_rank,
                     first_success_ep_rank=selected_result.first_success_ep_rank,
@@ -3446,6 +3567,10 @@ def construct_complete_solution(
                     elapsed_seconds=block_elapsed_seconds,
                     selected_level=selected_result.selected_level,
                     selection_reason=selected_result.selection_reason,
+                    level2_first_entry_before_sort=selected_result.level2_first_entry_before_sort,
+                    level2_first_entry_after_sort=selected_result.level2_first_entry_after_sort,
+                    level2_selected_entry_overlap_count=selected_result.level2_selected_entry_overlap_count,
+                    level2_entry_sort_seconds=selected_result.level2_entry_sort_seconds,
                 )
             )
             break
@@ -3506,7 +3631,11 @@ def construct_complete_solution(
                 entry_time=selected_assignment.entry_time,
                 exit_time=selected_assignment.exit_time,
                 selected_entry_index=selected_result.selected_entry_index,
-                selected_entry_original_rank=selected_result.selected_entry_index,
+                selected_entry_original_rank=(
+                    selected_result.selected_entry_original_rank
+                    if selected_result.selected_entry_original_rank is not None
+                    else selected_result.selected_entry_index
+                ),
                 selected_entry_candidates=selected_result.selected_entry_candidates,
                 first_success_cp_rank=selected_result.first_success_cp_rank,
                 first_success_ep_rank=selected_result.first_success_ep_rank,
@@ -3548,6 +3677,10 @@ def construct_complete_solution(
                 elapsed_seconds=block_elapsed_seconds,
                 selected_level=selected_result.selected_level,
                 selection_reason=selected_result.selection_reason,
+                level2_first_entry_before_sort=selected_result.level2_first_entry_before_sort,
+                level2_first_entry_after_sort=selected_result.level2_first_entry_after_sort,
+                level2_selected_entry_overlap_count=selected_result.level2_selected_entry_overlap_count,
+                level2_entry_sort_seconds=selected_result.level2_entry_sort_seconds,
             )
         )
         placement_records.append(
@@ -3572,7 +3705,11 @@ def construct_complete_solution(
                 tested_position_candidates=selected_result.tested_position_candidates,
                 feasibility_calls=selected_result.feasibility_calls,
                 selected_entry_index=selected_result.selected_entry_index,
-                selected_entry_original_rank=selected_result.selected_entry_index,
+                selected_entry_original_rank=(
+                    selected_result.selected_entry_original_rank
+                    if selected_result.selected_entry_original_rank is not None
+                    else selected_result.selected_entry_index
+                ),
                 first_success_cp_rank=selected_result.first_success_cp_rank,
                 first_success_ep_rank=selected_result.first_success_ep_rank,
                 cp_budget_hits=selected_result.cp_budget_hits,
@@ -3598,6 +3735,10 @@ def construct_complete_solution(
                 elapsed_seconds=block_elapsed_seconds,
                 selected_level=selected_result.selected_level,
                 selection_reason=selected_result.selection_reason,
+                level2_first_entry_before_sort=selected_result.level2_first_entry_before_sort,
+                level2_first_entry_after_sort=selected_result.level2_first_entry_after_sort,
+                level2_selected_entry_overlap_count=selected_result.level2_selected_entry_overlap_count,
+                level2_entry_sort_seconds=selected_result.level2_entry_sort_seconds,
             )
         )
 
